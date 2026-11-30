@@ -633,6 +633,59 @@ def list_company_holidays():
     return [{"holiday_date": str(row["holiday_date"]), "name": row["name"]} for row in attendance_store.list_all_holidays()]
 
 
+def describe_holiday_day(day):
+    """2026-12-25 becomes "Friday, 25 December 2026" (written out here, so it does not depend on the server's locale)."""
+    return f"{day.strftime('%A')}, {day.day} {day.strftime('%B %Y')}"
+
+
+def describe_days_away(day, today):
+    """"today", "tomorrow", "in 25 days" or "7 days ago", for the holiday list in the chat."""
+    days = (day - today).days
+    if days == 0:
+        return "today"
+    if days == 1:
+        return "tomorrow"
+    return f"in {days} days" if days > 0 else f"{-days} days ago"
+
+
+def build_holidays_chat_text(which, month_text, today):
+    """
+    The chat's answer to "what is the next holiday?". Plain code, no AI: the dates come straight from the company holiday
+    calendar (the holidays table), so the answer can never be invented. which is "next" (the default), "upcoming"
+    (every holiday still to come, today included) or "all"; month_text (YYYY-MM) narrows the answer to one month.
+    Not private: any logged-in employee may see the company calendar.
+    """
+    holidays = [{"day": date.fromisoformat(item["holiday_date"]), "name": item["name"]} for item in list_company_holidays()]
+
+    if (month_text or "").strip():
+        try:
+            year_text, month_number_text = month_text.strip().split("-")
+            first_day = date(int(year_text), int(month_number_text), 1)
+        except ValueError:
+            return "Please tell me the month like this: 2026-12."
+        in_month = [item for item in holidays if (item["day"].year, item["day"].month) == (first_day.year, first_day.month)]
+        month_name = f"{first_day.strftime('%B %Y')}"
+        if not in_month:
+            return f"There are no company holidays in {month_name}."
+        lines = [f"- {describe_holiday_day(item['day'])}: {item['name']}" for item in in_month]
+        return f"Company holidays in {month_name}:\n" + "\n".join(lines)
+
+    to_come = [item for item in holidays if item["day"] >= today]
+    if which == "all":
+        if not holidays:
+            return "No company holidays have been added to the calendar yet."
+        return "Company holidays:\n" + "\n".join(f"- {describe_holiday_day(item['day'])}: {item['name']}" for item in holidays)
+    if not to_come:
+        return "There are no upcoming company holidays on the calendar yet."
+    if which == "upcoming":
+        lines = [f"- {describe_holiday_day(item['day'])}: {item['name']} ({describe_days_away(item['day'], today)})" for item in to_come]
+        return "Upcoming company holidays:\n" + "\n".join(lines)
+    following = to_come[0]
+    if following["day"] == today:
+        return f"Today is a company holiday: {following['name']}."
+    return f"The next company holiday is {following['name']} on {describe_holiday_day(following['day'])} ({describe_days_away(following['day'], today)})."
+
+
 def list_correction_inbox(viewer):
     """Waiting correction requests. Only the super admin decides any of these (see decide_correction),
     so everyone else's inbox is empty - including HR's, over their own team."""

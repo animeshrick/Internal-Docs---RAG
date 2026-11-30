@@ -355,3 +355,90 @@ def test_checkout_prompt_no_changes_nothing(chat):
                                         "Do you want to check out now?")
     reply = chat("no")
     assert "Nothing was changed" in reply["answer"]
+
+
+# ------------------------------------------------------------------ the company holiday calendar
+@pytest.fixture
+def holidays(monkeypatch):
+    """The company calendar, as the holidays table would return it (oldest first). TODAY is 2026-11-07."""
+    rows = [{"holiday_date": "2026-01-26", "name": "Republic Day"},
+            {"holiday_date": "2026-11-07", "name": "Founders Day"},
+            {"holiday_date": "2026-11-09", "name": "Diwali"},
+            {"holiday_date": "2026-12-25", "name": "Christmas"},
+            {"holiday_date": "2027-01-01", "name": "New Year"}]
+    state = {"rows": rows}
+    monkeypatch.setattr(attendance_service.attendance_store, "list_all_holidays", lambda: state["rows"])
+    return state
+
+
+def test_holidays_next_is_read_from_the_calendar_not_the_policy(chat, holidays):
+    holidays["rows"] = [row for row in holidays["rows"] if row["holiday_date"] > "2026-11-07"]
+    reply = chat("next upcoming holiday", tool_message("get_holidays", which="next", month=""))
+    assert reply["answer"] == "The next company holiday is Diwali on Monday, 9 November 2026 (in 2 days)."
+    assert reply["sources"] == [] and reply["pending_action"] is None
+
+
+def test_holidays_next_says_so_when_today_is_a_holiday(chat, holidays):
+    reply = chat("is today a holiday?", tool_message("get_holidays", which="next"))
+    assert reply["answer"] == "Today is a company holiday: Founders Day."
+
+
+def test_holidays_next_with_nothing_given_defaults_to_the_next_one(chat, holidays):
+    holidays["rows"] = [{"holiday_date": "2026-11-08", "name": "Bhai Dooj"}]
+    reply = chat("next holiday", tool_message("get_holidays"))
+    assert reply["answer"] == "The next company holiday is Bhai Dooj on Sunday, 8 November 2026 (tomorrow)."
+
+
+def test_holidays_upcoming_lists_what_is_still_to_come(chat, holidays):
+    reply = chat("which holidays are left this year?", tool_message("get_holidays", which="upcoming"))
+    lines = reply["answer"].splitlines()
+    assert lines[0] == "Upcoming company holidays:"
+    assert lines[1:] == ["- Saturday, 7 November 2026: Founders Day (today)",
+                         "- Monday, 9 November 2026: Diwali (in 2 days)",
+                         "- Friday, 25 December 2026: Christmas (in 48 days)",
+                         "- Friday, 1 January 2027: New Year (in 55 days)"]
+
+
+def test_holidays_all_lists_the_whole_calendar_including_past_days(chat, holidays):
+    reply = chat("show the holiday list", tool_message("get_holidays", which="all"))
+    assert reply["answer"].splitlines()[0] == "Company holidays:"
+    assert "- Monday, 26 January 2026: Republic Day" in reply["answer"]
+    assert reply["answer"].count("\n- ") == 5
+
+
+def test_holidays_of_one_month(chat, holidays):
+    reply = chat("holidays in december", tool_message("get_holidays", which="upcoming", month="2026-12"))
+    assert reply["answer"] == "Company holidays in December 2026:\n- Friday, 25 December 2026: Christmas"
+    reply = chat("holidays in march", tool_message("get_holidays", month="2027-03"))
+    assert reply["answer"] == "There are no company holidays in March 2027."
+
+
+def test_a_garbled_month_from_the_model_is_explained(chat, holidays):
+    for bad in ("december", "2026-13", "2026/12", "2026-1-2"):
+        reply = chat("holidays in december", tool_message("get_holidays", month=bad))
+        assert reply["answer"] == "Please tell me the month like this: 2026-12."
+
+
+def test_holidays_with_an_empty_calendar(chat, holidays):
+    holidays["rows"] = []
+    assert "no upcoming company holidays" in chat("next holiday", tool_message("get_holidays", which="next"))["answer"]
+    assert "No company holidays have been added" in chat("all holidays", tool_message("get_holidays", which="all"))["answer"]
+
+
+def test_holidays_after_the_last_one_has_passed(chat, holidays):
+    holidays["rows"] = [{"holiday_date": "2026-01-26", "name": "Republic Day"}]
+    assert "no upcoming company holidays" in chat("next holiday", tool_message("get_holidays", which="upcoming"))["answer"]
+
+
+def test_every_role_may_ask_for_the_holidays(chat, holidays):
+    for role in ("employee", "pm", "hr", "ceo", "superadmin"):
+        person = {"employee_id": 3, "emp_id": "EMP003", "role": role}
+        reply = chat("next holiday", tool_message("get_holidays", which="next"), employee=person)
+        assert reply["answer"].startswith("Today is a company holiday") or "next company holiday" in reply["answer"]
+
+
+def test_the_router_is_told_about_the_holiday_tool():
+    names = [tool["name"] for tool in assistant.ROUTER_TOOLS]
+    assert "get_holidays" in names
+    assert "get_holidays" in assistant.ROUTER_SYSTEM_PROMPT
+    assert "never use search_policy" in assistant.ROUTER_SYSTEM_PROMPT

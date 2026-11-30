@@ -10,6 +10,7 @@ llm.py answers policy questions from the documents. This file sits in front of i
          list_my_leaves     -> the employee's requests + the policy text
          apply_leave        -> checks the rules, then asks "reply yes to confirm" (nothing is saved yet)
          cancel_leave       -> same, asks for confirmation first
+         get_holidays       -> the next / upcoming / all company holidays, read from the holiday calendar (no AI wording)
     3. The AI only PICKS the tool and reads the dates. The rules, the checks and the saving are normal code
        (hr/leave/service.py), and every tool works only on the logged-in employee's own data.
 """
@@ -84,6 +85,13 @@ ROUTER_TOOLS = [
             "person": {"type": "string", "description": "Empty for the employee themself. Otherwise the employee ID or name they asked about."}},
             "required": []}},
     {
+        "name": "get_holidays",
+        "description": "The company holiday calendar: the next holiday, the holidays still to come, the whole list, or the holidays of one month. Dates come from the calendar, not from the policy documents.",
+        "input_schema": {"type": "object", "properties": {
+            "which": {"type": "string", "enum": ["next", "upcoming", "all"], "description": "next = only the first holiday from today on. upcoming = every holiday still to come. all = the whole calendar. Use next when they ask for the next or coming holiday."},
+            "month": {"type": "string", "description": "YYYY-MM, only when they ask about one month (for example December). Empty string otherwise."}},
+            "required": []}},
+    {
         "name": "apply_leave",
         "description": "The employee asks to take leave on certain dates.",
         "input_schema": {"type": "object", "properties": {
@@ -152,6 +160,7 @@ Choose exactly one tool for each message:
 - list_my_leaves: leave requests (pending, approved, history), of the employee or of the person they name.
 - get_employee_info: everything about an employee (details, contact, salary, leave), of the employee or of the person they name.
 - get_attendance: questions about attendance (was I present, late days, hours worked, check-in times), of the employee or of the person they name.
+- get_holidays: questions about the company holidays or the holiday calendar (the next holiday, which days are holidays, holidays in a month). The dates are never in the policy documents, so never use search_policy for them. A question about holiday RULES or pay (for example "do I get paid on a holiday?") is still search_policy.
 - apply_leave: the employee asks to take leave on given dates.
 - cancel_leave: the employee asks to cancel one of their leave requests.
 - get_salary: any question about a salary, pay or salary breakdown. For the employee's own pay, person is an empty string. If they ask about somebody else, put that person in person (an employee ID, a name, or CEO).
@@ -521,6 +530,9 @@ def answer_chat_message(employee, question, history=None):
         if tool_name == "get_attendance":
             attendance_text = attendance_service.build_chat_text(employee, arguments.get("person"), (arguments.get("month") or "").strip() or None)
             return answer_with_employee_data(clean_question, attendance_text)
+        if tool_name == "get_holidays":
+            return build_reply(clean_question, attendance_service.build_holidays_chat_text(
+                arguments.get("which"), arguments.get("month"), leave_service.get_today()))
         if tool_name == "apply_leave":
             leave_service.refuse_superadmin(employee)
             return handle_apply_leave(employee_row, clean_question, arguments)
