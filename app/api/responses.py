@@ -134,6 +134,8 @@ class AttendanceTodayResponse(BaseModel):
     status: str
     is_late: bool
     is_early_leave: bool
+    check_in_reason: str | None = None   # why the person was late, when they said
+    check_out_reason: str | None = None  # why the person left before the end of office hours, when they said
     worked_minutes: int | None = None
     can_check_in: bool
     can_check_out: bool
@@ -154,6 +156,8 @@ class AttendanceDay(BaseModel):
     worked_minutes: int | None = None
     is_late: bool = False
     is_early_leave: bool = False
+    check_in_reason: str | None = None
+    check_out_reason: str | None = None
     note: str | None = None
 
 
@@ -190,6 +194,13 @@ class AttendanceTeamResponse(BaseModel):
     date: str
     people: list[AttendancePersonDay]
     summary: AttendanceSummary
+
+
+class Holiday(BaseModel):
+    """One company holiday, a row of the holidays table. holiday_date is YYYY-MM-DD."""
+
+    holiday_date: str
+    name: str
 
 
 class AttendanceCorrection(BaseModel):

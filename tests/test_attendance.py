@@ -412,3 +412,93 @@ def test_chat_never_shows_hidden_people(database):
         assert error.value.message == no_answer
     with pytest.raises(AttendanceError, match="exactly one employee"):
         service.build_chat_text(HR, "Nobody Here", None)
+
+
+# ------------------------------------------------------------------ the "Reason" for a late check-in or an early check-out
+def check_in_at(database, clock, reason=None, day="2026-11-12", employee=EMPLOYEE):
+    database.set_time(clock, day)
+    service.check_in(employee, LOCAL_IP, reason)
+    return database.get_attendance(employee["employee_id"], day)
+
+
+def check_out_at(database, clock, reason=None, day="2026-11-12", employee=EMPLOYEE):
+    database.set_time(clock, day)
+    service.check_out(employee, LOCAL_IP, reason)
+    return database.get_attendance(employee["employee_id"], day)
+
+
+def test_a_late_check_in_keeps_the_reason_without_the_extra_spaces(database):
+    row = check_in_at(database, "11:30", "  Bus broke down  ")
+    assert row["is_late"] is True and row["check_in_reason"] == "Bus broke down"
+    assert service.get_today_state(EMPLOYEE)["check_in_reason"] == "Bus broke down"
+
+
+def test_a_reason_is_dropped_when_the_check_in_is_on_time(database):
+    row = check_in_at(database, "10:30", "Traffic")
+    assert row["is_late"] is False and row.get("check_in_reason") is None
+    assert service.get_today_state(EMPLOYEE)["check_in_reason"] is None
+
+
+def test_the_late_time_itself_is_still_on_time(database):
+    assert check_in_at(database, "10:45", "Traffic").get("check_in_reason") is None
+    assert check_in_at(database, "10:46", "Traffic", employee=SALES)["check_in_reason"] == "Traffic"
+
+
+@pytest.mark.parametrize("reason", [None, "", "   "])
+def test_a_late_check_in_without_a_reason_is_fine(database, reason):
+    row = check_in_at(database, "11:30", reason)
+    assert row["is_late"] is True and row.get("check_in_reason") is None
+
+
+@pytest.mark.parametrize("out_clock", ["18:59", "18:00", "15:01", "14:00", "13:30"])
+def test_leaving_before_7pm_keeps_the_reason_even_for_a_half_day_or_less(database, out_clock):
+    check_in_at(database, "10:00")
+    row = check_out_at(database, out_clock, "Doctor appointment")
+    assert row["check_out_reason"] == "Doctor appointment"
+    assert service.get_today_state(EMPLOYEE)["check_out_reason"] == "Doctor appointment"
+
+
+@pytest.mark.parametrize("out_clock", ["19:00", "19:30", "21:15"])
+def test_a_reason_is_dropped_when_the_check_out_is_at_or_after_7pm(database, out_clock):
+    check_in_at(database, "10:00")
+    assert check_out_at(database, out_clock, "Doctor appointment").get("check_out_reason") is None
+
+
+def test_a_check_out_does_not_touch_the_late_reason_and_both_can_be_given(database):
+    check_in_at(database, "11:30", "Traffic")
+    row = check_out_at(database, "17:00", "Family function")
+    assert (row["check_in_reason"], row["check_out_reason"]) == ("Traffic", "Family function")
+    entry = next(day for day in service.get_my_month(EMPLOYEE, "2026-11")["days"] if day["date"] == "2026-11-12")
+    assert (entry["check_in_reason"], entry["check_out_reason"]) == ("Traffic", "Family function")
+
+
+def test_the_team_view_shows_the_reasons_to_the_people_who_see_the_day(database):
+    check_in_at(database, "11:30", "Traffic")
+    check_out_at(database, "17:00", "Family function")
+    database.set_time("20:00")
+    person = next(item for item in service.get_team_day(HR, "2026-11-12")["people"] if item["emp_id"] == "EMP-3")
+    assert (person["check_in_reason"], person["check_out_reason"]) == ("Traffic", "Family function")
+
+
+def test_a_day_without_any_reason_has_empty_reasons_in_the_calendar(database):
+    work_day(database, "10:00", "19:10")
+    entry = next(day for day in service.get_my_month(EMPLOYEE, "2026-11")["days"] if day["date"] == "2026-11-12")
+    assert entry["check_in_reason"] is None and entry["check_out_reason"] is None
+
+
+def test_a_corrected_time_clears_only_the_reason_that_belonged_to_the_old_time(database):
+    check_in_at(database, "11:30", "Traffic")
+    check_out_at(database, "17:00", "Family function")
+    settings = service.read_settings()
+    service.write_day(EMPLOYEE["employee_id"], "2026-11-12", None, india("2026-11-12", "19:05"), "correction", settings)
+    row = database.get_attendance(EMPLOYEE["employee_id"], "2026-11-12")
+    assert (row["check_in_reason"], row["check_out_reason"]) == ("Traffic", None)     # the check-out time changed, the check-in did not
+    service.write_day(EMPLOYEE["employee_id"], "2026-11-12", india("2026-11-12", "09:55"), None, "correction", settings)
+    assert database.get_attendance(EMPLOYEE["employee_id"], "2026-11-12")["check_in_reason"] is None
+
+
+def test_a_correction_on_a_day_without_reasons_does_not_add_the_reason_columns(database):
+    # Safe before sql/22 has been run: the columns are only written when a reason was stored.
+    work_day(database, "10:00", "19:10")
+    fields = service.write_day(EMPLOYEE["employee_id"], "2026-11-12", None, india("2026-11-12", "19:20"), "correction", service.read_settings())
+    assert "check_in_reason" not in fields and "check_out_reason" not in fields

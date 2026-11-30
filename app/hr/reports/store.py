@@ -10,12 +10,22 @@ import requests
 from app.core.supabase import REQUEST_TIMEOUT_SECONDS, build_headers, check_response, get_table_url, read_rows
 
 TABLE_NAME = "whatsapp_report_numbers"
-COLUMNS = "id,label,phone_number,created_at"
+
+
+class NumberAlreadyExists(Exception):
+    """The phone number is already on the list (the table's unique constraint on phone_number)."""
+
+
+def with_switch(row):
+    """A number is on unless the table says otherwise. Reading every column (not a fixed list) and filling this in
+    keeps the report working on a server that runs before sql/23_whatsapp_number_switch.sql has been run."""
+    return dict(row, is_active=row.get("is_active") is not False)
 
 
 def list_numbers():
     """Every number, oldest first (so the list order stays stable as numbers are added or removed)."""
-    return read_rows(TABLE_NAME, {"select": COLUMNS, "order": "id.asc"}, "Reading the WhatsApp report numbers")
+    rows = read_rows(TABLE_NAME, {"select": "*", "order": "id.asc"}, "Reading the WhatsApp report numbers")
+    return [with_switch(row) for row in rows]
 
 
 def insert_number(label, phone_number):
@@ -26,7 +36,19 @@ def insert_number(label, phone_number):
     if response.status_code == 409:
         return None
     check_response(response, "Saving the WhatsApp number")
-    return response.json()[0]
+    return with_switch(response.json()[0])
+
+
+def update_number(number_id, fields):
+    """Change one number (its label and phone number, or its on/off switch). Returns the saved row, or None if there is
+    no such number. Raises NumberAlreadyExists when the new phone number belongs to another row."""
+    response = requests.patch(get_table_url(TABLE_NAME), headers=build_headers({"Prefer": "return=representation"}),
+                              params={"id": f"eq.{number_id}"}, json=fields, timeout=REQUEST_TIMEOUT_SECONDS)
+    if response.status_code == 409:
+        raise NumberAlreadyExists()
+    check_response(response, "Updating the WhatsApp number")
+    rows = response.json()
+    return with_switch(rows[0]) if rows else None
 
 
 def delete_number(number_id):

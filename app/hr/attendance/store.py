@@ -89,6 +89,11 @@ def list_holidays(start_date, end_date):
                      "Reading the holidays")
 
 
+def list_all_holidays():
+    """Every company holiday, oldest first (the holiday list page). A company has a few dozen at most."""
+    return read_rows("holidays", {"select": "holiday_date,name", "order": "holiday_date.asc"}, "Reading the holidays")
+
+
 def list_approved_leaves(employee_ids, start_date, end_date):
     """Approved leave that touches the date range, for the given employees."""
     if not employee_ids:

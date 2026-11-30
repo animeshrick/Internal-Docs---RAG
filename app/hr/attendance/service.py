@@ -239,6 +239,17 @@ def evaluate_day(check_in_at, check_out_at, settings):
     return {"status": status, "is_late": is_late, "is_early_leave": is_early_leave, "worked_minutes": worked_minutes}
 
 
+def clean_reason(text):
+    """The reason the person typed, trimmed. Nothing typed (or only spaces) means no reason."""
+    return (text or "").strip() or None
+
+
+def is_before_office_end(moment, settings):
+    """True when this moment (India time) is before the end of office hours: a check-out now is an early one.
+    This is wider than the is_early_leave mark, which a half day or an absent day does not get."""
+    return moment.astimezone(COMPANY_TIME_ZONE).time() < settings["office_end"]
+
+
 def find_non_working_reason(day, holiday_name, leave_row):
     """Why nothing is expected on this day (weekend, holiday, full day of approved leave or WFH), or None."""
     if day.weekday() >= 5:
@@ -253,7 +264,8 @@ def find_non_working_reason(day, holiday_name, leave_row):
 def build_day_entry(day, row, holiday_name, leave_row, leave_types, today):
     """One line of a calendar: the day, its status and the times. row is the attendance row (or None)."""
     entry = {"date": day.isoformat(), "weekday": WEEKDAY_NAMES[day.weekday()], "status": None, "check_in_at": None,
-             "check_out_at": None, "worked_minutes": None, "is_late": False, "is_early_leave": False, "note": None}
+             "check_out_at": None, "worked_minutes": None, "is_late": False, "is_early_leave": False,
+             "check_in_reason": None, "check_out_reason": None, "note": None}
     if leave_row is not None:
         leave_name = leave_types.get(leave_row["leave_type"], {}).get("name", leave_row["leave_type"])
         entry["note"] = f"{leave_name} ({'half day' if leave_row['day_type'] == 'half' else 'full day'})"
@@ -265,7 +277,8 @@ def build_day_entry(day, row, holiday_name, leave_row, leave_types, today):
         if status == "checked_in" and day < today:
             status = "incomplete"                      # never checked out: needs a correction
         entry.update(status=status, check_in_at=row["check_in_at"], check_out_at=row["check_out_at"],
-                     worked_minutes=row["worked_minutes"], is_late=row["is_late"], is_early_leave=row["is_early_leave"])
+                     worked_minutes=row["worked_minutes"], is_late=row["is_late"], is_early_leave=row["is_early_leave"],
+                     check_in_reason=row.get("check_in_reason"), check_out_reason=row.get("check_out_reason"))
     elif day.weekday() >= 5:
         entry["status"] = "weekend"
     elif holiday_name:
@@ -345,6 +358,8 @@ def get_today_state(employee):
         "status": evaluation.get("status", "not_checked_in"),
         "is_late": evaluation.get("is_late", False),
         "is_early_leave": evaluation.get("is_early_leave", False),
+        "check_in_reason": evaluation.get("check_in_reason"),
+        "check_out_reason": evaluation.get("check_out_reason"),
         "worked_minutes": evaluation.get("worked_minutes"),
         "can_check_in": row is None and reason is None,
         "can_check_out": row is not None and row["check_out_at"] is None,
@@ -355,30 +370,34 @@ def get_today_state(employee):
     }
 
 
-def check_in(employee, client_ip):
+def check_in(employee, client_ip, reason=None):
+    """reason is kept only when the person is late; on time there is nothing to explain, so the text is dropped."""
     require_attendance(employee)
     settings = read_settings()
     check_network(settings, client_ip)
     now = get_now()
     today = now.astimezone(COMPANY_TIME_ZONE).date()
 
-    row, reason, holiday_name = describe_today(employee["employee_id"], today)
+    row, non_working_reason, holiday_name = describe_today(employee["employee_id"], today)
     if row is not None:
         raise AttendanceError(f"You already checked in today at {format_clock(row['check_in_at'])}.", 409)
-    if reason is not None:
-        raise AttendanceError(f"{explain_non_working_day(reason, holiday_name)} No check-in is needed.", 400)
+    if non_working_reason is not None:
+        raise AttendanceError(f"{explain_non_working_day(non_working_reason, holiday_name)} No check-in is needed.", 400)
 
     evaluation = evaluate_day(now, None, settings)
+    fields = {"employee_id": employee["employee_id"], "work_date": today.isoformat(), "check_in_at": now.isoformat(),
+              "check_in_ip": str(client_ip), "status": evaluation["status"], "is_late": evaluation["is_late"], "source": "self"}
+    if evaluation["is_late"] and clean_reason(reason):
+        fields["check_in_reason"] = clean_reason(reason)      # only written when there is one, so a day on time never touches the column
     try:
-        attendance_store.insert_attendance({
-            "employee_id": employee["employee_id"], "work_date": today.isoformat(), "check_in_at": now.isoformat(),
-            "check_in_ip": str(client_ip), "status": evaluation["status"], "is_late": evaluation["is_late"], "source": "self"})
+        attendance_store.insert_attendance(fields)
     except attendance_store.AttendanceConflictError:
         raise AttendanceError("You already checked in today.", 409)
     return get_today_state(employee)
 
 
-def check_out(employee, client_ip):
+def check_out(employee, client_ip, reason=None):
+    """reason is kept only when the person leaves before the end of office hours (7 PM); otherwise it is dropped."""
     require_attendance(employee)
     settings = read_settings()
     check_network(settings, client_ip)
@@ -392,7 +411,10 @@ def check_out(employee, client_ip):
         raise AttendanceError(f"You already checked out today at {format_clock(row['check_out_at'])}.", 409)
 
     evaluation = evaluate_day(parse_timestamp(row["check_in_at"]), now, settings)
-    attendance_store.update_attendance(row["id"], {"check_out_at": now.isoformat(), "check_out_ip": str(client_ip), **evaluation})
+    fields = {"check_out_at": now.isoformat(), "check_out_ip": str(client_ip), **evaluation}
+    if is_before_office_end(now, settings) and clean_reason(reason):
+        fields["check_out_reason"] = clean_reason(reason)
+    attendance_store.update_attendance(row["id"], fields)
     return get_today_state(employee)
 
 
@@ -509,6 +531,12 @@ def write_day(employee_id, work_date, requested_in, requested_out, source, setti
     fields = {"check_in_at": final_in.isoformat(), "check_out_at": final_out.isoformat() if final_out else None,
               "source": source, **evaluation}
     if existing_row:
+        # A time that is replaced no longer matches the reason given for the old one. Only touch the column when
+        # a reason is stored, so a day without one is written exactly as before.
+        if requested_in and existing_row.get("check_in_reason"):
+            fields["check_in_reason"] = None
+        if requested_out and existing_row.get("check_out_reason"):
+            fields["check_out_reason"] = None
         attendance_store.update_attendance(existing_row["id"], fields)
     else:
         attendance_store.insert_attendance(dict(fields, employee_id=employee_id, work_date=work_date))
@@ -598,6 +626,11 @@ def list_my_corrections(employee):
     require_attendance(employee)
     rows = attendance_store.list_corrections([employee["employee_id"]])
     return [describe_correction(row, {employee["employee_id"]: employee}) for row in rows]
+
+
+def list_company_holidays():
+    """Every company holiday, oldest first. Not private: any logged-in employee may see the company calendar."""
+    return [{"holiday_date": str(row["holiday_date"]), "name": row["name"]} for row in attendance_store.list_all_holidays()]
 
 
 def list_correction_inbox(viewer):

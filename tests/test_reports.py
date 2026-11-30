@@ -29,15 +29,24 @@ def numbers_db(monkeypatch):
     next_id = {"value": 0}
 
     def list_numbers():
-        return list(rows)
+        return [dict(row) for row in rows]
 
     def insert_number(label, phone_number):
         if any(row["phone_number"] == phone_number for row in rows):
             return None
         next_id["value"] += 1
-        row = {"id": next_id["value"], "label": label, "phone_number": phone_number, "created_at": "2026-11-16T00:00:00Z"}
+        row = {"id": next_id["value"], "label": label, "phone_number": phone_number, "created_at": "2026-11-16T00:00:00Z", "is_active": True}
         rows.append(row)
-        return row
+        return dict(row)
+
+    def update_number(number_id, fields):
+        for row in rows:
+            if row["id"] == number_id:
+                if "phone_number" in fields and any(other is not row and other["phone_number"] == fields["phone_number"] for other in rows):
+                    raise reports_store.NumberAlreadyExists()
+                row.update(fields)
+                return dict(row)
+        return None
 
     def delete_number(number_id):
         for index, row in enumerate(rows):
@@ -47,6 +56,7 @@ def numbers_db(monkeypatch):
 
     monkeypatch.setattr(reports_store, "list_numbers", list_numbers)
     monkeypatch.setattr(reports_store, "insert_number", insert_number)
+    monkeypatch.setattr(reports_store, "update_number", update_number)
     monkeypatch.setattr(reports_store, "delete_number", delete_number)
     return rows
 
@@ -294,6 +304,8 @@ def test_only_the_super_admin_may_use_the_endpoints(api):
     assert client.get("/superadmin/whatsapp-numbers", headers=HEADERS).status_code == 403
     assert client.post("/superadmin/whatsapp-numbers", json={"label": "X", "phone_number": "+919876543210"}, headers=HEADERS).status_code == 403
     assert client.delete("/superadmin/whatsapp-numbers/1", headers=HEADERS).status_code == 403
+    assert client.post("/superadmin/whatsapp-numbers/1", json={"label": "X", "phone_number": "+919876543210"}, headers=HEADERS).status_code == 403
+    assert client.post("/superadmin/whatsapp-numbers/1/active", json={"is_active": False}, headers=HEADERS).status_code == 403
     assert client.post("/superadmin/whatsapp-report/send-now", headers=HEADERS).status_code == 403
 
 
@@ -302,3 +314,33 @@ def test_send_now_endpoint_uses_the_service(api, monkeypatch):
     response = client.post("/superadmin/whatsapp-report/send-now", headers=HEADERS)
     assert response.status_code == 200
     assert response.json() == [{"label": "Debayan", "phone_number": "+919876543210", "ok": True, "error": None}]
+
+
+def test_endpoints_edit_a_number(api):
+    first = client.post("/superadmin/whatsapp-numbers", json={"label": "Debayan", "phone_number": "+919876543210"}, headers=HEADERS).json()
+    other = client.post("/superadmin/whatsapp-numbers", json={"label": "Priya", "phone_number": "+919999999999"}, headers=HEADERS).json()
+
+    response = client.post(f"/superadmin/whatsapp-numbers/{first['id']}", json={"label": "Debayan Sen", "phone_number": "+91 91111 11111"}, headers=HEADERS)
+    assert response.status_code == 200
+    assert response.json()["label"] == "Debayan Sen" and response.json()["phone_number"] == "+919111111111"
+    assert [row["label"] for row in client.get("/superadmin/whatsapp-numbers", headers=HEADERS).json()] == ["Debayan Sen", "Priya"]
+
+    clash = client.post(f"/superadmin/whatsapp-numbers/{other['id']}", json={"label": "Priya", "phone_number": "+919111111111"}, headers=HEADERS)
+    assert clash.status_code == 409 and "already on the list" in clash.json()["detail"]
+    assert client.post(f"/superadmin/whatsapp-numbers/{first['id']}", json={"label": " ", "phone_number": "+919111111111"}, headers=HEADERS).status_code == 400
+    assert client.post("/superadmin/whatsapp-numbers/999", json={"label": "X", "phone_number": "+919876543210"}, headers=HEADERS).status_code == 404
+
+
+def test_endpoints_switch_a_number_off_and_on(api):
+    saved = client.post("/superadmin/whatsapp-numbers", json={"label": "Debayan", "phone_number": "+919876543210"}, headers=HEADERS).json()
+    assert saved["is_active"] is True
+
+    off = client.post(f"/superadmin/whatsapp-numbers/{saved['id']}/active", json={"is_active": False}, headers=HEADERS)
+    assert off.status_code == 200 and off.json()["is_active"] is False
+    assert client.get("/superadmin/whatsapp-numbers", headers=HEADERS).json()[0]["is_active"] is False
+
+    on = client.post(f"/superadmin/whatsapp-numbers/{saved['id']}/active", json={"is_active": True}, headers=HEADERS)
+    assert on.status_code == 200 and on.json()["is_active"] is True
+
+    assert client.post(f"/superadmin/whatsapp-numbers/{saved['id']}/active", json={}, headers=HEADERS).status_code == 422
+    assert client.post("/superadmin/whatsapp-numbers/999/active", json={"is_active": False}, headers=HEADERS).status_code == 404

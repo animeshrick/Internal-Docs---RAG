@@ -3,7 +3,8 @@ hr/reports/service.py - the twice-daily WhatsApp HR report (attendance + leave +
 and the list of numbers it goes to.
 
 Rules:
-    - Only the super admin manages the number list (add/remove), capped at MAXIMUM_NUMBERS.
+    - Only the super admin manages the number list (add, edit, switch off or on, remove), capped at MAXIMUM_NUMBERS.
+      A number that is switched off keeps its place on the list (and counts toward the cap) but is not sent the report.
     - The report is built for one day (today, India time, unless a day is given) from the same
       attendance/leave data the team attendance page already computes - nothing new is worked out
       here that the rest of the app doesn't already know how to work out.
@@ -67,6 +68,31 @@ def add_number(admin, label, phone_number):
     saved = reports_store.insert_number(label, phone_number)
     if saved is None:
         raise ReportError("That number is already on the list.", 409)
+    return saved
+
+
+def edit_number(admin, number_id, label, phone_number):
+    """Change the label and the phone number of one entry (the same rules as adding)."""
+    require_superadmin(admin)
+    label = (label or "").strip()
+    if not label:
+        raise ReportError("Please give this number a label (whose number it is).")
+    phone_number = normalize_phone_number(phone_number)
+    try:
+        saved = reports_store.update_number(number_id, {"label": label, "phone_number": phone_number})
+    except reports_store.NumberAlreadyExists:
+        raise ReportError("That number is already on the list.", 409)
+    if saved is None:
+        raise ReportError("I could not find that number.", 404)
+    return saved
+
+
+def set_number_active(admin, number_id, is_active):
+    """Switch one entry off (it keeps its place but gets no report) or back on."""
+    require_superadmin(admin)
+    saved = reports_store.update_number(number_id, {"is_active": bool(is_active)})
+    if saved is None:
+        raise ReportError("I could not find that number.", 404)
     return saved
 
 
@@ -199,11 +225,14 @@ def build_daily_report_fields(for_date=None):
 
 # ------------------------------------------------------------------ sending
 def send_daily_report(for_date=None):
-    """Build today's report and send it to every configured number. One number's failure (for
-    example AiSensy refusing it) never stops the others. Returns one result per number."""
+    """Build today's report and send it to every number that is switched on. One number's failure (for
+    example AiSensy refusing it) never stops the others. Returns one result per number that was tried."""
+    switched_on = [entry for entry in reports_store.list_numbers() if entry.get("is_active", True)]
+    if not switched_on:
+        return []
     report_fields = build_daily_report_fields(for_date)
     results = []
-    for entry in reports_store.list_numbers():
+    for entry in switched_on:
         try:
             aisensy.send_report(entry["phone_number"], report_fields)
             results.append({"label": entry["label"], "phone_number": entry["phone_number"], "ok": True, "error": None})

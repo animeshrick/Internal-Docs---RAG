@@ -20,9 +20,11 @@ Endpoints:
     POST /government-id                   submit my government ID once: Aadhaar (both sides) or PAN (front only)
     GET  /me                              who am I
     GET  /me/profile                      my own details
+    GET  /holidays                        the company holiday list, in date order (everyone who is logged in)
     GET  /attendance/today                my check-in state for today
-    POST /attendance/check-in             check in (office network only, when the network check is on)
-    POST /attendance/check-out            check out
+    POST /attendance/check-in             check in (office network only, when the network check is on); an optional
+                                          {"reason"} is kept only when the person is late
+    POST /attendance/check-out            check out; an optional {"reason"} is kept only when it is before office end
     GET  /attendance/mine                 my month (?month=2026-11)
     GET  /attendance/team                 HR and PM: everybody below me on one day (?date=2026-11-12)
     GET  /attendance/person/{emp_id}      HR and PM: one person's month
@@ -57,6 +59,8 @@ Endpoints:
     GET  /superadmin/audit-log            super admin only: who was acted on, what, and when
     GET  /superadmin/whatsapp-numbers     super admin only: the numbers receiving the twice-daily report
     POST /superadmin/whatsapp-numbers     super admin only: add a number (label + phone number), max 10
+    POST /superadmin/whatsapp-numbers/{id}          super admin only: change a number's label and phone number
+    POST /superadmin/whatsapp-numbers/{id}/active   super admin only: switch a number off (kept on the list) or on
     DELETE /superadmin/whatsapp-numbers/{id}  super admin only: remove a number
     POST /superadmin/whatsapp-report/send-now  super admin only: send today's report right now (to test AiSensy)
     GET  /admin/attendance-settings       HR only: the network check switch and the office networks
@@ -113,6 +117,7 @@ from app.api.limits import (
 from app.api.requests import (
     AttachDocumentRequest,
     AttendanceCorrectionRequest,
+    AttendanceMarkRequest,
     ChangePasswordRequest,
     ChatRequest,
     CorrectionDecisionRequest,
@@ -133,6 +138,7 @@ from app.api.requests import (
     WhatsAppVerifyRequest,
     WhatsAppSetPasswordRequest,
     SendMessageRequest,
+    WhatsAppNumberActiveRequest,
     WhatsAppNumberRequest,
 )
 from app.api.responses import (
@@ -145,6 +151,7 @@ from app.api.responses import (
     CredentialsResponse,
     GovernmentIdSavedResponse,
     GovernmentIdStatusResponse,
+    Holiday,
     LoginResponse,
     ProfileResponse,
     SuperadminGovernmentIdListRow,
@@ -536,13 +543,15 @@ def attendance_today(employee: dict = Depends(get_ready_employee)):
 
 
 @app.post("/attendance/check-in", response_model=AttendanceTodayResponse)
-def attendance_check_in(request: Request, employee: dict = Depends(get_ready_employee)):
-    return attendance_service.check_in(employee, get_client_ip(request))
+def attendance_check_in(request: Request, body: AttendanceMarkRequest | None = None, employee: dict = Depends(get_ready_employee)):
+    """The body is optional (older screens send none). A reason is kept only when the check-in is late."""
+    return attendance_service.check_in(employee, get_client_ip(request), body.reason if body else None)
 
 
 @app.post("/attendance/check-out", response_model=AttendanceTodayResponse)
-def attendance_check_out(request: Request, employee: dict = Depends(get_ready_employee)):
-    return attendance_service.check_out(employee, get_client_ip(request))
+def attendance_check_out(request: Request, body: AttendanceMarkRequest | None = None, employee: dict = Depends(get_ready_employee)):
+    """The body is optional (older screens send none). A reason is kept only when the check-out is before office end."""
+    return attendance_service.check_out(employee, get_client_ip(request), body.reason if body else None)
 
 
 @app.get("/attendance/mine", response_model=AttendanceMonthResponse)
@@ -560,6 +569,12 @@ def attendance_team(date: str | None = Query(default=None, pattern=r"^\d{4}-\d{2
 def attendance_person(emp_id: str, month: str | None = Query(default=None, pattern=r"^\d{4}-\d{2}$"),
                       employee: dict = Depends(get_ready_employee)):
     return attendance_service.get_person_month(employee, emp_id, month)
+
+
+@app.get("/holidays", response_model=list[Holiday])
+def company_holidays(employee: dict = Depends(get_ready_employee)):
+    """The company holiday list, in date order. Everyone who is logged in can read it."""
+    return attendance_service.list_company_holidays()
 
 
 @app.post("/attendance/corrections", response_model=AttendanceCorrection)
@@ -667,6 +682,22 @@ def add_whatsapp_number(request: WhatsAppNumberRequest, admin: dict = Depends(re
     """Add one number. Up to 10 at a time; remove one first to add another."""
     result = reports_service.add_number(admin, request.label, request.phone_number)
     logger.info("WhatsApp report number %s added by %s", result["phone_number"], admin["emp_id"])
+    return result
+
+
+@app.post("/superadmin/whatsapp-numbers/{number_id}")
+def edit_whatsapp_number(number_id: int, request: WhatsAppNumberRequest, admin: dict = Depends(require_superadmin)):
+    """Change the label and phone number of one entry."""
+    result = reports_service.edit_number(admin, number_id, request.label, request.phone_number)
+    logger.info("WhatsApp report number %s changed by %s", result["phone_number"], admin["emp_id"])
+    return result
+
+
+@app.post("/superadmin/whatsapp-numbers/{number_id}/active")
+def set_whatsapp_number_active(number_id: int, request: WhatsAppNumberActiveRequest, admin: dict = Depends(require_superadmin)):
+    """Switch one entry off (it stays on the list but gets no report) or back on."""
+    result = reports_service.set_number_active(admin, number_id, request.is_active)
+    logger.info("WhatsApp report number %s set active=%s by %s", result["phone_number"], request.is_active, admin["emp_id"])
     return result
 
 

@@ -14,6 +14,7 @@ from typing import Literal
 from pydantic import BaseModel, Field
 
 from app.api.limits import (
+    MAXIMUM_ATTENDANCE_REASON_LENGTH,
     MAXIMUM_GOVERNMENT_ID_NUMBER_LENGTH,
     MAXIMUM_MESSAGE_BODY_LENGTH,
     MAXIMUM_PASSWORD_INPUT_LENGTH,
@@ -85,6 +86,13 @@ class ChatRequest(BaseModel):
 
 
 # ------------------------------------------------------------------ attendance
+class AttendanceMarkRequest(BaseModel):
+    """The optional body of check-in and check-out. A reason is kept only when the person is late (check-in)
+    or leaves before the end of office hours (check-out); on any other day it is ignored."""
+
+    reason: str | None = Field(default=None, max_length=MAXIMUM_ATTENDANCE_REASON_LENGTH)
+
+
 class AttendanceCorrectionRequest(BaseModel):
     """A missed check-in or check-out. The times are 24 hour India time, for example 10:05 or 19:10."""
 
@@ -138,6 +146,12 @@ class WhatsAppNumberRequest(BaseModel):
 
     label: str = Field(min_length=1, max_length=100)
     phone_number: str = Field(min_length=1, max_length=20)
+
+
+class WhatsAppNumberActiveRequest(BaseModel):
+    """Switch one WhatsApp report number off (it stays on the list) or back on."""
+
+    is_active: bool
 
 
 class OfficeNetworkActiveRequest(BaseModel):
