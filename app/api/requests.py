@@ -122,6 +122,13 @@ class SuperadminAttendanceRequest(BaseModel):
     check_out_time: str | None = Field(default=None, pattern=r"^\d{2}:\d{2}$")
 
 
+class SuperadminHolidayRequest(BaseModel):
+    """A company holiday: its day and its name. Used to add a holiday and to edit one (the edit sends the new day and name)."""
+
+    holiday_date: datetime.date
+    name: str = Field(min_length=1, max_length=100)
+
+
 class CorrectionDecisionRequest(BaseModel):
     decision: Literal["approved", "rejected"]
     note: str | None = Field(default=None, max_length=300)

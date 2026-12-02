@@ -68,6 +68,25 @@ def read_rows(table_name, params, action_description):
     return response.json()
 
 
+# Supabase answers at most this many rows to one request (its default limit), however many rows match.
+READ_PAGE_SIZE = 1000
+
+
+def read_all_rows(table_name, params, action_description):
+    """Like read_rows, but asks page after page until every matching row has arrived.
+
+    One request returns at most READ_PAGE_SIZE rows and says nothing when more were left out, so a long
+    list (all employees over many weeks) would be cut off silently. params needs an "order" that never
+    ties (put the id last), otherwise a row can be skipped or repeated between two pages.
+    """
+    all_rows = []
+    while True:
+        page = read_rows(table_name, dict(params, limit=READ_PAGE_SIZE, offset=len(all_rows)), action_description)
+        all_rows.extend(page)
+        if len(page) < READ_PAGE_SIZE:
+            return all_rows
+
+
 def flatten_role(row):
     """PostgREST sends the embedded login as a dictionary or a list. We want row["role"] (or None).
 

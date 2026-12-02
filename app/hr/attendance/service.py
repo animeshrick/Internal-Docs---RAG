@@ -9,7 +9,7 @@ Hierarchy (top to low): CEO, CTO, HR, PM, then everybody else (employee, sales, 
       an employee sees only themself. Nobody sees upward, and HR does not see another HR.
 
 The day (all times are India time; the numbers live in the attendance_settings table):
-    - Check-in after late_after (10:45, that is the 45 minute buffer after the 10:00 start) is marked late.
+    - Check-in after late_after (10:15 since Dec 2026, a 15 minute buffer after the 10:00 start; it was 10:45 before) is marked late.
     - Worked time less than half_day_hours (4.5) is absent.
     - A check-out at or before early_leave_after (15:00) is a half day.
     - A check-out after 15:00 but before the end of the office day (19:00) is present with an early-leave mark.

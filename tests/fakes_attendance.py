@@ -59,7 +59,8 @@ class FakeAttendanceDatabase:
     def install(self, monkeypatch):
         monkeypatch.setattr(attendance_service, "get_now", lambda: self.now)
         for name in ("get_settings update_settings list_active_office_networks list_all_office_networks insert_office_network "
-                     "update_office_network list_people get_person list_holidays list_approved_leaves "
+                     "update_office_network list_people get_person list_holidays list_all_holidays get_holiday insert_holiday "
+                     "update_holiday delete_holiday list_approved_leaves "
                      "get_attendance list_attendance insert_attendance update_attendance insert_correction get_correction "
                      "list_corrections update_correction").split():
             monkeypatch.setattr(attendance_store, name, getattr(self, name))
@@ -112,6 +113,38 @@ class FakeAttendanceDatabase:
 
     def list_holidays(self, start_date, end_date):
         return [{"holiday_date": day, "name": name} for day, name in self.holidays.items() if str(start_date) <= day <= str(end_date)]
+
+    def list_all_holidays(self):
+        return [{"holiday_date": day, "name": self.holidays[day]} for day in sorted(self.holidays)]
+
+    def get_holiday(self, holiday_date):
+        day = str(holiday_date)
+        return {"holiday_date": day, "name": self.holidays[day]} if day in self.holidays else None
+
+    def insert_holiday(self, fields):
+        day = str(fields["holiday_date"])
+        if day in self.holidays:
+            raise attendance_store.AttendanceConflictError()
+        self.holidays[day] = fields["name"]
+        return {"holiday_date": day, "name": fields["name"]}
+
+    def update_holiday(self, holiday_date, fields):
+        old_day = str(holiday_date)
+        if old_day not in self.holidays:
+            return None
+        new_day = str(fields.get("holiday_date", old_day))
+        if new_day != old_day and new_day in self.holidays:
+            raise attendance_store.AttendanceConflictError()
+        name = fields.get("name", self.holidays[old_day])
+        del self.holidays[old_day]
+        self.holidays[new_day] = name
+        return {"holiday_date": new_day, "name": name}
+
+    def delete_holiday(self, holiday_date):
+        day = str(holiday_date)
+        if day not in self.holidays:
+            return None
+        return {"holiday_date": day, "name": self.holidays.pop(day)}
 
     def list_approved_leaves(self, employee_ids, start_date, end_date):
         return [leave for leave in self.leaves if leave["employee_id"] in employee_ids

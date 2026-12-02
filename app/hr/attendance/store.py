@@ -8,7 +8,7 @@ from datetime import datetime, timezone
 
 import requests
 
-from app.core.supabase import REQUEST_TIMEOUT_SECONDS, build_headers, check_response, flatten_role, get_table_url, read_rows
+from app.core.supabase import REQUEST_TIMEOUT_SECONDS, build_headers, check_response, flatten_role, get_table_url, read_all_rows, read_rows
 
 SETTINGS_TABLE_NAME = "attendance_settings"
 OFFICE_NETWORKS_TABLE_NAME = "office_networks"
@@ -94,14 +94,50 @@ def list_all_holidays():
     return read_rows("holidays", {"select": "holiday_date,name", "order": "holiday_date.asc"}, "Reading the holidays")
 
 
+# The three functions below are used only by the super admin holiday screen (hr/superadmin/service.py).
+# "holiday_date" is the primary key of the table, so there is at most one holiday per day.
+def get_holiday(holiday_date):
+    """The holiday on that day, or None."""
+    rows = read_rows("holidays", {"select": "holiday_date,name", "holiday_date": f"eq.{holiday_date}", "limit": 1}, "Reading the holiday")
+    return rows[0] if rows else None
+
+
+def insert_holiday(fields):
+    """Add a holiday. Raises AttendanceConflictError when that day already has one."""
+    return insert_row("holidays", fields, "Saving the holiday")
+
+
+def update_holiday(holiday_date, fields):
+    """Change the name and/or the day of a holiday. Returns the row, or None when there is no holiday on holiday_date.
+    Raises AttendanceConflictError when the new day already has a different holiday."""
+    response = requests.patch(get_table_url("holidays"), headers=build_headers({"Prefer": "return=representation"}),
+                              params={"holiday_date": f"eq.{holiday_date}"}, json=fields, timeout=REQUEST_TIMEOUT_SECONDS)
+    if response.status_code == 409:
+        raise AttendanceConflictError()
+    check_response(response, "Updating the holiday")
+    rows = response.json()
+    return rows[0] if rows else None
+
+
+def delete_holiday(holiday_date):
+    """Remove a holiday. Returns the removed row, or None when there was no holiday on that day."""
+    response = requests.delete(get_table_url("holidays"), headers=build_headers({"Prefer": "return=representation"}),
+                               params={"holiday_date": f"eq.{holiday_date}"}, timeout=REQUEST_TIMEOUT_SECONDS)
+    check_response(response, "Removing the holiday")
+    rows = response.json()
+    return rows[0] if rows else None
+
+
 def list_approved_leaves(employee_ids, start_date, end_date):
     """Approved leave that touches the date range, for the given employees."""
     if not employee_ids:
         return []
     id_list = ",".join(str(employee_id) for employee_id in employee_ids)
-    return read_rows("leave_requests", {"select": "employee_id,leave_type,start_date,end_date,day_type", "status": "eq.approved",
-                                        "employee_id": f"in.({id_list})", "start_date": f"lte.{end_date}", "end_date": f"gte.{start_date}"},
-                     "Reading the approved leaves")
+    # "days" is what the leave cost when it was applied (0.5 for a half day); the employee report adds it up.
+    return read_all_rows("leave_requests", {"select": "employee_id,leave_type,start_date,end_date,day_type,days", "status": "eq.approved",
+                                            "employee_id": f"in.({id_list})", "start_date": f"lte.{end_date}", "end_date": f"gte.{start_date}",
+                                            "order": "id.asc"},
+                         "Reading the approved leaves")
 
 
 # ------------------------------------------------------------------ the daily record
@@ -116,9 +152,10 @@ def list_attendance(employee_ids, start_date, end_date):
     if not employee_ids:
         return []
     id_list = ",".join(str(employee_id) for employee_id in employee_ids)
-    return read_rows(ATTENDANCE_TABLE_NAME, {"select": "*", "employee_id": f"in.({id_list})",
-                                             "and": f"(work_date.gte.{start_date},work_date.lte.{end_date})", "order": "work_date.asc"},
-                     "Reading the attendance")
+    # Every page is read: all employees over a long period is more than one request can hold.
+    return read_all_rows(ATTENDANCE_TABLE_NAME, {"select": "*", "employee_id": f"in.({id_list})",
+                                                 "and": f"(work_date.gte.{start_date},work_date.lte.{end_date})", "order": "work_date.asc,id.asc"},
+                         "Reading the attendance")
 
 
 def insert_attendance(fields):

@@ -4,11 +4,14 @@ hr/superadmin/service.py - what the super admin can do for other people.
     - Apply leave for anyone. It is approved at once, on any past date, and still follows the balance rules.
     - Set the check-in and check-out times of anyone on any past day.
 Weekends and company holidays are a barrier for both: nothing can be saved on those days.
+    - Read the employee report: every employee's attendance, leave taken, late check-ins and early leaves for a period.
+    - Add, edit and remove company holidays. Everyone reads the list on the Holiday list page; only the super admin changes it.
 
 Every change made here for someone else is also written to the audit log (sql/13_superadmin_audit.sql),
 so there is always a record of who did what, for whom, and when - see list_audit_log below.
 """
 import logging
+from datetime import date, timedelta
 
 from app.hr.attendance import service as attendance_service
 from app.hr.attendance import store as attendance_store
@@ -143,3 +146,220 @@ def list_audit_log(admin, limit=50):
     """Recent super admin actions, newest first - who did what, for whom, and when."""
     require_superadmin(admin)
     return superadmin_store.list_audit_entries(limit)
+
+
+# ------------------------------------------------------------------ company holidays
+MAXIMUM_HOLIDAY_NAME_LENGTH = 100
+EARLIEST_HOLIDAY_YEAR = 2000     # a typed year such as 0026 or 2062 is almost always a typing slip
+LATEST_HOLIDAY_YEAR = 2100
+
+
+def record_company_audit_entry(admin, action, details):
+    """Like record_audit_entry, for a change that belongs to the whole company and not to one employee (no target).
+    Best-effort too: if it fails, the holiday change that already succeeded stays."""
+    try:
+        superadmin_store.insert_audit_entry({
+            "actor_id": admin["employee_id"], "actor_emp_id": admin["emp_id"],
+            "target_id": None, "target_emp_id": None,
+            "action": action, "details": details,
+        })
+    except Exception:
+        logger.exception("Could not save the super admin audit entry for %s", action)
+
+
+def clean_holiday_name(name_text):
+    """Single spaces, not empty, not too long."""
+    name = " ".join((name_text or "").split())
+    if not name:
+        raise LeaveError("Please give the holiday a name.")
+    if len(name) > MAXIMUM_HOLIDAY_NAME_LENGTH:
+        raise LeaveError(f"The holiday name can be at most {MAXIMUM_HOLIDAY_NAME_LENGTH} characters.")
+    return name
+
+
+def check_holiday_date(holiday_date):
+    if not EARLIEST_HOLIDAY_YEAR <= holiday_date.year <= LATEST_HOLIDAY_YEAR:
+        raise LeaveError(f"Please check the year of that date. It must be between {EARLIEST_HOLIDAY_YEAR} and {LATEST_HOLIDAY_YEAR}.")
+
+
+def holiday_exists_message(existing_holiday):
+    return f"{existing_holiday['holiday_date']} already has a holiday ({existing_holiday['name']}). Edit that one instead."
+
+
+def add_holiday(admin, holiday_date, name_text):
+    """Add one company holiday. A weekend date is allowed. Leave already approved around the date is left as it is."""
+    require_superadmin(admin)
+    check_holiday_date(holiday_date)
+    name = clean_holiday_name(name_text)
+    existing_holiday = attendance_store.get_holiday(holiday_date.isoformat())
+    if existing_holiday is not None:
+        raise LeaveError(holiday_exists_message(existing_holiday), 409)
+    try:
+        saved = attendance_store.insert_holiday({"holiday_date": holiday_date.isoformat(), "name": name})
+    except attendance_store.AttendanceConflictError:
+        # Someone added the same day between the check above and the save.
+        raise LeaveError(f"{holiday_date.isoformat()} already has a holiday. Edit that one instead.", 409)
+    record_company_audit_entry(admin, "holiday_added", {"holiday_date": saved["holiday_date"], "name": saved["name"]})
+    return {"message": f"{saved['name']} was added on {saved['holiday_date']}.", "holiday": {"holiday_date": str(saved["holiday_date"]), "name": saved["name"]}}
+
+
+def edit_holiday(admin, current_date, new_date, name_text):
+    """Change the day and/or the name of the holiday that is now on current_date."""
+    require_superadmin(admin)
+    check_holiday_date(new_date)
+    name = clean_holiday_name(name_text)
+    current_holiday = attendance_store.get_holiday(current_date.isoformat())
+    if current_holiday is None:
+        raise LeaveError("There is no holiday on that day. It may have been removed already.", 404)
+    if new_date == current_date and name == current_holiday["name"]:
+        return {"message": "Nothing was changed.", "holiday": {"holiday_date": str(current_holiday["holiday_date"]), "name": current_holiday["name"]}}
+    if new_date != current_date:
+        holiday_on_new_date = attendance_store.get_holiday(new_date.isoformat())
+        if holiday_on_new_date is not None:
+            raise LeaveError(holiday_exists_message(holiday_on_new_date), 409)
+    try:
+        saved = attendance_store.update_holiday(current_date.isoformat(), {"holiday_date": new_date.isoformat(), "name": name})
+    except attendance_store.AttendanceConflictError:
+        raise LeaveError(f"{new_date.isoformat()} already has a holiday. Edit that one instead.", 409)
+    if saved is None:
+        raise LeaveError("There is no holiday on that day. It may have been removed already.", 404)
+    record_company_audit_entry(admin, "holiday_edited", {
+        "from_date": str(current_holiday["holiday_date"]), "from_name": current_holiday["name"],
+        "to_date": str(saved["holiday_date"]), "to_name": saved["name"],
+    })
+    return {"message": f"{saved['name']} is now on {saved['holiday_date']}.", "holiday": {"holiday_date": str(saved["holiday_date"]), "name": saved["name"]}}
+
+
+def remove_holiday(admin, holiday_date):
+    """Remove one company holiday."""
+    require_superadmin(admin)
+    removed = attendance_store.delete_holiday(holiday_date.isoformat())
+    if removed is None:
+        raise LeaveError("There is no holiday on that day. It may have been removed already.", 404)
+    record_company_audit_entry(admin, "holiday_removed", {"holiday_date": str(removed["holiday_date"]), "name": removed["name"]})
+    return {"message": f"{removed['name']} on {removed['holiday_date']} was removed."}
+
+
+# ------------------------------------------------------------------ the employee report
+# One line per employee for a period: attendance, leave taken, late check-ins and early leaves.
+MAXIMUM_REPORT_DAYS = 366        # the longest period one report may cover
+WFH_LEAVE_TYPE = "wfh"           # work from home is saved like a leave, but it is not leave taken
+
+
+def parse_report_period(start_date, end_date):
+    """The first and last day of the report. Nothing given means the 1st of this month up to today.
+    The future has no attendance yet, so an end date after today is cut back to today."""
+    today = attendance_service.get_today()
+    last_day = min(end_date or today, today)
+    first_day = start_date or last_day.replace(day=1)
+    if first_day > last_day:
+        raise AttendanceError("The start date must be on or before the end date, and it cannot be in the future.")
+    if (last_day - first_day).days + 1 > MAXIMUM_REPORT_DAYS:
+        raise AttendanceError(f"Please choose a period of at most {MAXIMUM_REPORT_DAYS} days.")
+    return first_day, last_day
+
+
+def is_working_day(day, holidays):
+    """Monday to Friday and not a company holiday. holidays looks like {"2026-12-25": "Christmas"}."""
+    return day.weekday() < 5 and day.isoformat() not in holidays
+
+
+def count_working_days(first_day, last_day, holidays):
+    working_days = 0
+    day = first_day
+    while day <= last_day:
+        if is_working_day(day, holidays):
+            working_days += 1
+        day += timedelta(days=1)
+    return working_days
+
+
+def count_leave_days_inside(leave_row, first_day, last_day, holidays, leave_types):
+    """How many days of one approved leave fall inside the period.
+
+    A leave that is fully inside costs what it cost when it was applied (its saved days, so a half day stays 0.5).
+    A leave that starts before or ends after the period is cut at the edges, and the part inside is counted
+    the way its leave type counts days: working days (no weekend, no holiday) or every calendar day.
+    """
+    leave_start = date.fromisoformat(leave_row["start_date"])
+    leave_end = date.fromisoformat(leave_row["end_date"])
+    inside_start, inside_end = max(leave_start, first_day), min(leave_end, last_day)
+    if inside_start > inside_end:
+        return 0.0
+    if (inside_start, inside_end) == (leave_start, leave_end):
+        return float(leave_row["days"])
+    count_mode = leave_types.get(leave_row["leave_type"], {}).get("count_mode", "working_days")
+    days_inside = 0
+    day = inside_start
+    while day <= inside_end:
+        if count_mode == "calendar_days" or is_working_day(day, holidays):
+            days_inside += 1
+        day += timedelta(days=1)
+    return float(days_inside)
+
+
+def is_late_check_in(day_entry, settings):
+    """Checked in after the late time (10:15). It is worked out from the real check-in time, so the report
+    always follows the current setting, also for days saved while the late time was still 10:45."""
+    return bool(day_entry["check_in_at"]) and attendance_service.to_local(day_entry["check_in_at"]).time() > settings["late_after"]
+
+
+def is_early_leave(day_entry, settings):
+    """Checked out before the end of office hours (7 PM) on the same day. Any check-out before 7 PM counts, a half day too."""
+    if not day_entry["check_out_at"]:
+        return False
+    check_out_moment = attendance_service.to_local(day_entry["check_out_at"])
+    return check_out_moment.date().isoformat() == day_entry["date"] and check_out_moment.time() < settings["office_end"]
+
+
+def build_report_row(person, day_entries, approved_leaves, holidays, leave_types, first_day, last_day, settings):
+    """The report line of one employee. day_entries has one entry per calendar day of the period."""
+    summary = attendance_service.build_summary(day_entries)
+    leave_days_by_type = {}
+    wfh_days = 0.0
+    for leave_row in approved_leaves:
+        if leave_row["employee_id"] != person["id"]:
+            continue
+        days_inside = count_leave_days_inside(leave_row, first_day, last_day, holidays, leave_types)
+        if leave_row["leave_type"] == WFH_LEAVE_TYPE:
+            wfh_days += days_inside
+        elif days_inside > 0:
+            leave_days_by_type[leave_row["leave_type"]] = leave_days_by_type.get(leave_row["leave_type"], 0.0) + days_inside
+    return {
+        "emp_id": person["emp_id"], "full_name": person["full_name"], "dept": person.get("dept"),
+        "present_days": summary["present"], "half_days": summary["half_day"], "absent_days": summary["absent"],
+        "no_check_out_days": summary["incomplete"], "wfh_days": wfh_days,
+        "leave_days": leave_days_by_type, "leave_days_total": sum(leave_days_by_type.values()),
+        "late_check_ins": sum(1 for day_entry in day_entries if is_late_check_in(day_entry, settings)),
+        "early_leaves": sum(1 for day_entry in day_entries if is_early_leave(day_entry, settings)),
+        "worked_minutes": summary["worked_minutes"],
+    }
+
+
+def get_employee_report(admin, start_date, end_date):
+    """Every employee who has attendance, over one period. The CEO, the CTO and the super admin have none, so they are not listed."""
+    require_superadmin(admin)
+    first_day, last_day = parse_report_period(start_date, end_date)
+    settings = attendance_service.read_settings()
+    people = [person for person in attendance_store.list_people()
+              if person.get("role") != "superadmin" and attendance_service.get_access_level(person) is not None]
+    calendar_data = attendance_service.load_calendar_data([person["id"] for person in people], first_day, last_day)
+    _attendance_rows, holidays, approved_leaves, leave_types = calendar_data
+
+    today = attendance_service.get_today()
+    employee_rows = [build_report_row(person, attendance_service.build_entries_for_person(person["id"], first_day, last_day, calendar_data, today),
+                                      approved_leaves, holidays, leave_types, first_day, last_day, settings)
+                     for person in people]
+
+    # One column per leave type (work from home has its own column). A type that was switched off but still has leave in the period is kept too.
+    leave_type_names = {code: leave_type["name"] for code, leave_type in leave_types.items() if code != WFH_LEAVE_TYPE}
+    for employee_row in employee_rows:
+        for code in employee_row["leave_days"]:
+            leave_type_names.setdefault(code, code)
+    return {
+        "start_date": first_day.isoformat(), "end_date": last_day.isoformat(),
+        "working_days": count_working_days(first_day, last_day, holidays),
+        "late_after": settings["late_after"].strftime("%H:%M"), "office_end": settings["office_end"].strftime("%H:%M"),
+        "leave_types": [{"code": code, "name": name} for code, name in leave_type_names.items()],
+        "employees": employee_rows,
+    }

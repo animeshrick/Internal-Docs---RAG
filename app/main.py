@@ -57,6 +57,10 @@ Endpoints:
     GET  /superadmin/government-ids/{emp_id}/image-url   super admin only: temporary link to one side (?side=front)
     DELETE /superadmin/government-ids/{emp_id}  super admin only: clear it, so that person submits a new one
     GET  /superadmin/audit-log            super admin only: who was acted on, what, and when
+    GET  /superadmin/employee-report      super admin only: every employee's attendance, leave taken, late check-ins and early leaves (?start_date=&end_date=)
+    POST /superadmin/holidays             super admin only: add a company holiday (date + name)
+    POST /superadmin/holidays/{date}      super admin only: change the date and/or name of the holiday on {date} (2026-12-25)
+    DELETE /superadmin/holidays/{date}    super admin only: remove the holiday on {date}
     GET  /superadmin/whatsapp-numbers     super admin only: the numbers receiving the twice-daily report
     POST /superadmin/whatsapp-numbers     super admin only: add a number (label + phone number), max 10
     POST /superadmin/whatsapp-numbers/{id}          super admin only: change a number's label and phone number
@@ -129,6 +133,7 @@ from app.api.requests import (
     OfficeNetworkActiveRequest,
     OfficeNetworkRequest,
     SuperadminAttendanceRequest,
+    SuperadminHolidayRequest,
     SuperadminLeaveRequest,
     LeaveDecisionRequest,
     LoginRequest,
@@ -668,6 +673,36 @@ def clear_government_id(emp_id: str, admin: dict = Depends(require_superadmin)):
 def superadmin_audit_log_endpoint(limit: int = Query(50, ge=1, le=200), admin: dict = Depends(require_superadmin)):
     """Who the super admin acted on, what was done, and when. Newest first."""
     return superadmin_service.list_audit_log(admin, limit)
+
+
+@app.get("/superadmin/employee-report")
+def superadmin_employee_report(start_date: datetime.date | None = None, end_date: datetime.date | None = None, admin: dict = Depends(require_superadmin)):
+    """All employees for one period (this month up to today when no dates are given). Late means after the late time (10:15), early leave means before 7 PM."""
+    return superadmin_service.get_employee_report(admin, start_date, end_date)
+
+
+# ------------------------------------------------------------------ company holidays (super admin)
+# Everyone reads the list with GET /holidays. Changes are written to the super admin audit log.
+@app.post("/superadmin/holidays")
+def superadmin_add_holiday(request: SuperadminHolidayRequest, admin: dict = Depends(require_superadmin)):
+    result = superadmin_service.add_holiday(admin, request.holiday_date, request.name)
+    logger.info("Holiday %s added on %s by %s", result["holiday"]["name"], request.holiday_date, admin["emp_id"])
+    return result
+
+
+@app.post("/superadmin/holidays/{holiday_date}")
+def superadmin_edit_holiday(holiday_date: datetime.date, request: SuperadminHolidayRequest, admin: dict = Depends(require_superadmin)):
+    """The day in the address is the holiday as it is now; the day in the body is where it should be after the change."""
+    result = superadmin_service.edit_holiday(admin, holiday_date, request.holiday_date, request.name)
+    logger.info("Holiday of %s changed by %s", holiday_date, admin["emp_id"])
+    return result
+
+
+@app.delete("/superadmin/holidays/{holiday_date}")
+def superadmin_remove_holiday(holiday_date: datetime.date, admin: dict = Depends(require_superadmin)):
+    result = superadmin_service.remove_holiday(admin, holiday_date)
+    logger.info("Holiday of %s removed by %s", holiday_date, admin["emp_id"])
+    return result
 
 
 # ------------------------------------------------------------------ WhatsApp daily report (super admin)
