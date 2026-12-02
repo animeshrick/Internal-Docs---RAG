@@ -111,6 +111,7 @@ class ProfileResponse(BaseModel):
     full_name: str
     role: str
     dept: str | None = None
+    job_summary: str | None = None  # the job title; the profile page shows it as the department when dept is empty
     email: str | None = None
     phone: str | None = None
     gender: str | None = None
@@ -146,7 +147,7 @@ class AttendanceTodayResponse(BaseModel):
 
 
 class AttendanceDay(BaseModel):
-    """One day of a calendar. status: present, half_day, absent, incomplete, on_leave, holiday, weekend, checked_in, not_checked_in."""
+    """One day of a calendar. status: present, half_day, absent, incomplete, on_leave, wfh, holiday, weekend, checked_in, not_checked_in, upcoming (a working day after today)."""
 
     date: str
     weekday: str

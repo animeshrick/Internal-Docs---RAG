@@ -13,6 +13,17 @@ sys.path.insert(0, str(PROJECT_ROOT))
 from app.rag.ingest.parsing import parse_folder  # noqa: E402
 
 
+@pytest.fixture(scope="session", autouse=True)
+def log_files_go_to_a_temporary_folder(tmp_path_factory):
+    """write_log (app/core/logs.py) writes to data/logs. A test run must never add files there."""
+    from app.core import logs
+    original_folder = logs.LOG_DIR
+    logs.LOG_DIR = tmp_path_factory.mktemp("logs")
+    yield
+    logs.close_log_files()
+    logs.LOG_DIR = original_folder
+
+
 @pytest.fixture(scope="session")
 def parsed_documents():
     """Parse the 14 raw files once and share the result with every test."""

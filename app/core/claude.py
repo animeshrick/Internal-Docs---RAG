@@ -18,8 +18,7 @@ import time
 import requests
 
 from app.core.config import get_required_setting, get_setting
-
-logger = logging.getLogger(__name__)
+from app.core.logs import ERROR_LOG, write_log
 
 CLAUDE_API_URL = "https://api.anthropic.com/v1/messages"
 ANTHROPIC_VERSION = "2023-06-01"
@@ -63,8 +62,7 @@ def call_claude(messages, max_tokens, temperature=0.0, system=None, tools=None):
         response = requests.post(CLAUDE_API_URL, headers=headers, json=request_body, timeout=REQUEST_TIMEOUT_SECONDS)
 
         if response.status_code in RETRY_STATUS_CODES and attempt_number < MAXIMUM_ATTEMPTS:
-            logger.warning("Claude is busy (status %s), waiting %ds (attempt %d of %d)",
-                           response.status_code, SECONDS_TO_WAIT_BEFORE_RETRY, attempt_number, MAXIMUM_ATTEMPTS)
+            write_log(ERROR_LOG, f"Claude is busy (status {response.status_code}), waiting {SECONDS_TO_WAIT_BEFORE_RETRY}s (attempt {attempt_number} of {MAXIMUM_ATTEMPTS})", log_level=logging.WARNING)
             time.sleep(SECONDS_TO_WAIT_BEFORE_RETRY)
             continue
 

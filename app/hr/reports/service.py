@@ -19,8 +19,7 @@ from app.hr.attendance import store as attendance_store
 from app.hr.leave import service as leave_service
 from app.hr.reports import aisensy
 from app.hr.reports import store as reports_store
-
-logger = logging.getLogger(__name__)
+from app.core.logs import ERROR_LOG, write_log
 
 MAXIMUM_NUMBERS = 10
 MINIMUM_PHONE_DIGITS = 10
@@ -237,7 +236,7 @@ def send_daily_report(for_date=None):
             aisensy.send_report(entry["phone_number"], report_fields)
             results.append({"label": entry["label"], "phone_number": entry["phone_number"], "ok": True, "error": None})
         except aisensy.AiSensyError as error:
-            logger.error("WhatsApp HR report to %s (%s) failed: %s", entry["label"], entry["phone_number"], error)
+            write_log(ERROR_LOG, f"WhatsApp HR report to {entry['label']} ({entry['phone_number']}) failed: {error}", log_level=logging.ERROR)
             results.append({"label": entry["label"], "phone_number": entry["phone_number"], "ok": False, "error": str(error)})
     return results
 

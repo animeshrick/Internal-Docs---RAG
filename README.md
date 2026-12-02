@@ -19,7 +19,7 @@ app/
   core/
     paths.py             PROJECT_ROOT and the data paths, in one place
     config.py            .env loading and get_required_setting()
-    logs.py              setup_logging(), called by entry points only
+    logs.py              write_log(): the log files in data/logs
     supabase.py          the generic PostgREST client every store shares
   rag/
     ingest/
@@ -90,22 +90,43 @@ then deploy the embedding function with `supabase functions deploy embed --no-ve
 
 ## Logging
 
-Two separate channels, on purpose:
+Two separate things, on purpose:
 
-* **Diagnostics go to a logger, on stderr.** Every module does
-  `logger = logging.getLogger(__name__)` and logs its own progress, retries and
-  skipped files. No module adds a handler, so importing one stays silent.
-* **What you asked to see goes to stdout** with `print`: the answer, the score
-  table, the chunk counts. So `python -m app.rag.eval.evaluation > scores.txt`
-  captures the scores and leaves the chatter on screen.
+* **What the server did and what went wrong goes to files in `data/logs/`.** Every module calls
+  `write_log(file_name, message, data=None, log_level=logging.INFO, exc_info=False)` from
+  `app/core/logs.py`, with one of the file-name constants so a typo cannot create a stray file:
 
-Only entry points call `setup_logging()`: `app/main.py` and each `__main__` block.
-Set the level with `LOG_LEVEL` in `.env`, or per run:
+  | File | What is in it |
+  | --- | --- |
+  | `app.log` | What people did: employees and logins created, passwords reset, leave and corrections decided, uploads, holiday, report-number and network changes |
+  | `errors.log` | Everything that went wrong, with the traceback: failed uploads and chat requests, Claude and embedding retries, WhatsApp report failures, and any unexpected error the API answered with a 500 |
+  | `scheduler.log` | The WhatsApp HR report and the checkout reminder: started, sent, skipped |
+  | `ingest.log` | The offline tools: parsing, embeddings, the index, the evaluation |
+
+  Inside an `except` block, `write_log(ERROR_LOG, "what failed", log_level=logging.ERROR, exc_info=True)`
+  also writes the traceback. An error nothing else catches is written by the catch-all handler in
+  `app/main.py`; the website still gets the same plain `500 Internal Server Error` as before.
+* **What a command-line tool prints for the person who ran it stays on `print`**: the answer, the score
+  table, the chunk counts, a temporary password. So `python -m app.rag.eval.evaluation > scores.txt`
+  captures the scores.
+
+Rules for the log files:
+
+* Never put a password, a token, an ID number or a whole request in a message.
+* A file rotates at 5 MB and keeps 5 old copies (`errors.log.1` to `errors.log.5`), so it cannot fill the
+  disk. This is safe for one server process, which is how the systemd service runs uvicorn.
+* Writing a log never breaks the request that wrote it. If the file cannot be written (folder permissions,
+  a full disk), one line goes to stderr instead, which the service shows in `journalctl -u hrms`.
+* `LOG_LEVEL` in `.env` is the lowest level written (DEBUG, INFO by default, WARNING, ERROR).
+* `data/logs/` is in `.gitignore`. The tests write to a temporary folder, never to `data/logs/`.
+
+On the server the files are in `/opt/hrms/app/data/logs/`. To follow the errors as they happen:
 
 ```bash
-LOG_LEVEL=DEBUG python -m app.rag.ingest.chunking     # adds per-document detail
-LOG_LEVEL=WARNING python -m app.rag.ingest.embeddings # only retries and problems
+sudo tail -f /opt/hrms/app/data/logs/errors.log
 ```
+
+uvicorn's own lines (each request, a crash while starting) still go to `journalctl -u hrms`.
 
 ## Dependencies
 

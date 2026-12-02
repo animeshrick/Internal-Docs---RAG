@@ -11,6 +11,7 @@ Then open http://127.0.0.1:8000/docs to try it in the browser.
 
 Endpoints:
     GET  /health                          open to everyone
+    GET  /version                         open to everyone: the git commit the running server started from (see deploy/deploy.sh)
     GET  /system/downtime                 open to everyone: which pages are down for planned maintenance,
                                           plus the emergency broadcast shown at the top of every page
     POST /login                           emp_id + password -> token
@@ -103,7 +104,7 @@ from typing import Literal
 
 from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import JSONResponse
+from fastapi.responses import JSONResponse, PlainTextResponse
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from starlette.concurrency import run_in_threadpool
 from starlette.middleware.base import BaseHTTPMiddleware
@@ -164,8 +165,9 @@ from app.api.responses import (
 )
 from app.core import downtime
 from app.core import presence
+from app.core import version
 from app.core.config import get_setting
-from app.core.logs import setup_logging
+from app.core.logs import APP_LOG, ERROR_LOG, write_log
 from app.identity import auth
 from app.hr.attendance import service as attendance_service
 from app.hr.documents import service as documents_service
@@ -191,9 +193,6 @@ from app.hr.leave.service import LeaveError
 from app.hr.payroll.service import PayrollError
 from app.hr.reports.service import ReportError
 from app.hr.government_id.service import GovernmentIdError
-
-setup_logging()                      # the API is an entry point too
-logger = logging.getLogger(__name__)
 
 
 @asynccontextmanager
@@ -273,6 +272,16 @@ def handle_report_error(request, error):
     return JSONResponse(status_code=error.status_code, content={"detail": error.message, "code": "report_rule"})
 
 
+@app.exception_handler(Exception)
+def handle_unexpected_error(request, error):
+    """Any error that nothing above caught: write it, with its full traceback, to data/logs/errors.log
+    and answer exactly as the server would on its own (a plain 500). Only the path is written, never the
+    query string, which could hold a name or a token."""
+    write_log(ERROR_LOG, f"Unhandled error on {request.method} {request.url.path}", log_level=logging.ERROR,
+              exc_info=(type(error), error, error.__traceback__))
+    return PlainTextResponse("Internal Server Error", status_code=500)
+
+
 # ------------------------------------------------------------------ who is calling?
 def get_current_employee(credentials: HTTPAuthorizationCredentials = Depends(bearer_scheme)):
     """Any valid login token. Used by /change-password."""
@@ -337,6 +346,13 @@ MESSAGES_SHOWN_TO_THE_AI = 6      # the AI reads the last 3 questions and 3 answ
 def health_check():
     """Tells a load balancer or a person that the server is running."""
     return {"status": "ok"}
+
+
+@app.get("/version")
+def version_info():
+    """Which build is running: the short git commit it started from, that commit's date and when the server started.
+    The deploy script compares it with the commit it just pulled. Open to everyone, like /health."""
+    return version.get_version()
 
 
 @app.get("/system/downtime")
@@ -406,7 +422,7 @@ async def upload_government_id_image(request: Request, side: Literal["front", "b
         await run_in_threadpool(storage_store.upload_file, storage_store.GOVERNMENT_IDS_BUCKET,
                                 image_path, file_bytes, content_type)
     except Exception:
-        logger.exception("Government ID image upload failed")
+        write_log(ERROR_LOG, "Government ID image upload failed", log_level=logging.ERROR, exc_info=True)
         raise HTTPException(status_code=502, detail="The image could not be saved right now. Please try again.")
     return {"side": side, "image_path": image_path, "content_type": content_type}
 
@@ -422,7 +438,7 @@ def submit_my_government_id(request: GovernmentIdRequest, employee: dict = Depen
     """
     result = government_id_service.submit(employee, request.id_type, request.id_number,
                                           request.front_image_path, request.back_image_path)
-    logger.info("Government ID submitted by %s", employee["emp_id"])
+    write_log(APP_LOG, f"Government ID submitted by {employee['emp_id']}")
     return result
 
 
@@ -430,7 +446,7 @@ def submit_my_government_id(request: GovernmentIdRequest, employee: dict = Depen
 def create_employee(request: CreateEmployeeRequest, hr_employee: dict = Depends(require_hr)):
     """HR only. Adds a new employee row. Call /register afterwards to give them a login."""
     result = employees_service.create_employee(request.model_dump())
-    logger.info("Employee %s created by %s", result["emp_id"], hr_employee["emp_id"])
+    write_log(APP_LOG, f"Employee {result['emp_id']} created by {hr_employee['emp_id']}")
     return result
 
 
@@ -438,7 +454,7 @@ def create_employee(request: CreateEmployeeRequest, hr_employee: dict = Depends(
 def register(request: RegisterRequest, hr_employee: dict = Depends(require_hr)):
     """HR only. Creates the login for an employee that already exists in the employee table."""
     result = auth.create_credentials(request.emp_id, request.role)
-    logger.info("Login created for %s (role %s) by %s", result["emp_id"], result["role"], hr_employee["emp_id"])
+    write_log(APP_LOG, f"Login created for {result['emp_id']} (role {result['role']}) by {hr_employee['emp_id']}")
     return result
 
 
@@ -446,7 +462,7 @@ def register(request: RegisterRequest, hr_employee: dict = Depends(require_hr)):
 def reset_password(request: ResetPasswordRequest, hr_employee: dict = Depends(require_hr)):
     """HR only. New temporary password for a forgotten password or a locked account."""
     result = auth.reset_password(request.emp_id)
-    logger.info("Password reset for %s by %s", result["emp_id"], hr_employee["emp_id"])
+    write_log(APP_LOG, f"Password reset for {result['emp_id']} by {hr_employee['emp_id']}")
     return result
 
 
@@ -470,7 +486,7 @@ def whatsapp_set_password(request: WhatsAppSetPasswordRequest, _=Depends(require
     """Turn 3. The chosen password is saved as a TEMPORARY one: still must be changed on the website."""
     result = auth.set_temporary_password_from_whatsapp(
         request.phone_number, request.reset_ticket, request.new_password)
-    logger.info("Temporary password set over WhatsApp for %s", result["emp_id"])
+    write_log(APP_LOG, f"Temporary password set over WhatsApp for {result['emp_id']}")
     return result
 
 
@@ -488,12 +504,12 @@ def read_me(employee: dict = Depends(get_current_employee)):
 @app.post("/chat", response_model=ChatResponse)
 def chat(request: ChatRequest, employee: dict = Depends(get_ready_employee)):
     """Answer one message: a policy question, a question about my leave, or a leave action. Needs a login token."""
-    logger.info("Chat request from %s", employee["emp_id"])
+    write_log(APP_LOG, f"Chat request from {employee['emp_id']}")
     asked_at = datetime.datetime.now(datetime.timezone.utc)
     try:
         history = chat_store.list_messages(employee["employee_id"], MESSAGES_SHOWN_TO_THE_AI)
     except Exception:
-        logger.exception("Could not read the chat history (the answer continues without it)")
+        write_log(ERROR_LOG, "Could not read the chat history (the answer continues without it)", log_level=logging.ERROR, exc_info=True)
         history = []
     try:
         result = answer_chat_message(employee, request.question, history)
@@ -503,14 +519,14 @@ def chat(request: ChatRequest, employee: dict = Depends(get_ready_employee)):
                 datetime.datetime.now(datetime.timezone.utc))
             result = dict(result, asked_at=question_row["created_at"], answered_at=answer_row["created_at"])
         except Exception:
-            logger.exception("Could not save the chat messages (the answer is still sent)")
+            write_log(ERROR_LOG, "Could not save the chat messages (the answer is still sent)", log_level=logging.ERROR, exc_info=True)
         return result
     except ValueError as error:
         # An empty question (for example, only spaces).
         raise HTTPException(status_code=400, detail=str(error))
     except Exception:
         # Log the real error for us, but send the client a safe, generic message.
-        logger.exception("Chat request failed")
+        write_log(ERROR_LOG, "Chat request failed", log_level=logging.ERROR, exc_info=True)
         raise HTTPException(
             status_code=502,
             detail="The assistant could not answer right now. Please try again in a moment.",
@@ -600,7 +616,7 @@ def attendance_correction_inbox(employee: dict = Depends(get_ready_employee)):
 @app.post("/attendance/corrections/{correction_id}/decision", response_model=AttendanceCorrection)
 def attendance_decide_correction(correction_id: int, request: CorrectionDecisionRequest, employee: dict = Depends(get_ready_employee)):
     decided = attendance_service.decide_correction(employee, correction_id, request.decision, request.note)
-    logger.info("Attendance correction %s %s by %s", correction_id, request.decision, employee["emp_id"])
+    write_log(APP_LOG, f"Attendance correction {correction_id} {request.decision} by {employee['emp_id']}")
     return decided
 
 
@@ -630,14 +646,14 @@ def superadmin_leave_balances(emp_id: str, on_date: datetime.date | None = None,
 def superadmin_apply_leave(request: SuperadminLeaveRequest, admin: dict = Depends(require_superadmin)):
     result = superadmin_service.apply_leave(admin, request.emp_id, request.leave_type, request.start_date, request.end_date,
                                             request.day_type, request.reason)
-    logger.info("Super admin %s applied leave %s for %s", admin["emp_id"], result["leave_id"], request.emp_id)
+    write_log(APP_LOG, f"Super admin {admin['emp_id']} applied leave {result['leave_id']} for {request.emp_id}")
     return result
 
 
 @app.post("/superadmin/attendance")
 def superadmin_mark_attendance(request: SuperadminAttendanceRequest, admin: dict = Depends(require_superadmin)):
     result = superadmin_service.mark_attendance(admin, request.emp_id, request.work_date, request.check_in_time, request.check_out_time)
-    logger.info("Super admin %s set attendance of %s on %s", admin["emp_id"], request.emp_id, request.work_date)
+    write_log(APP_LOG, f"Super admin {admin['emp_id']} set attendance of {request.emp_id} on {request.work_date}")
     return result
 
 
@@ -686,7 +702,7 @@ def superadmin_employee_report(start_date: datetime.date | None = None, end_date
 @app.post("/superadmin/holidays")
 def superadmin_add_holiday(request: SuperadminHolidayRequest, admin: dict = Depends(require_superadmin)):
     result = superadmin_service.add_holiday(admin, request.holiday_date, request.name)
-    logger.info("Holiday %s added on %s by %s", result["holiday"]["name"], request.holiday_date, admin["emp_id"])
+    write_log(APP_LOG, f"Holiday {result['holiday']['name']} added on {request.holiday_date} by {admin['emp_id']}")
     return result
 
 
@@ -694,14 +710,14 @@ def superadmin_add_holiday(request: SuperadminHolidayRequest, admin: dict = Depe
 def superadmin_edit_holiday(holiday_date: datetime.date, request: SuperadminHolidayRequest, admin: dict = Depends(require_superadmin)):
     """The day in the address is the holiday as it is now; the day in the body is where it should be after the change."""
     result = superadmin_service.edit_holiday(admin, holiday_date, request.holiday_date, request.name)
-    logger.info("Holiday of %s changed by %s", holiday_date, admin["emp_id"])
+    write_log(APP_LOG, f"Holiday of {holiday_date} changed by {admin['emp_id']}")
     return result
 
 
 @app.delete("/superadmin/holidays/{holiday_date}")
 def superadmin_remove_holiday(holiday_date: datetime.date, admin: dict = Depends(require_superadmin)):
     result = superadmin_service.remove_holiday(admin, holiday_date)
-    logger.info("Holiday of %s removed by %s", holiday_date, admin["emp_id"])
+    write_log(APP_LOG, f"Holiday of {holiday_date} removed by {admin['emp_id']}")
     return result
 
 
@@ -716,7 +732,7 @@ def list_whatsapp_numbers(admin: dict = Depends(require_superadmin)):
 def add_whatsapp_number(request: WhatsAppNumberRequest, admin: dict = Depends(require_superadmin)):
     """Add one number. Up to 10 at a time; remove one first to add another."""
     result = reports_service.add_number(admin, request.label, request.phone_number)
-    logger.info("WhatsApp report number %s added by %s", result["phone_number"], admin["emp_id"])
+    write_log(APP_LOG, f"WhatsApp report number {result['phone_number']} added by {admin['emp_id']}")
     return result
 
 
@@ -724,7 +740,7 @@ def add_whatsapp_number(request: WhatsAppNumberRequest, admin: dict = Depends(re
 def edit_whatsapp_number(number_id: int, request: WhatsAppNumberRequest, admin: dict = Depends(require_superadmin)):
     """Change the label and phone number of one entry."""
     result = reports_service.edit_number(admin, number_id, request.label, request.phone_number)
-    logger.info("WhatsApp report number %s changed by %s", result["phone_number"], admin["emp_id"])
+    write_log(APP_LOG, f"WhatsApp report number {result['phone_number']} changed by {admin['emp_id']}")
     return result
 
 
@@ -732,14 +748,14 @@ def edit_whatsapp_number(number_id: int, request: WhatsAppNumberRequest, admin: 
 def set_whatsapp_number_active(number_id: int, request: WhatsAppNumberActiveRequest, admin: dict = Depends(require_superadmin)):
     """Switch one entry off (it stays on the list but gets no report) or back on."""
     result = reports_service.set_number_active(admin, number_id, request.is_active)
-    logger.info("WhatsApp report number %s set active=%s by %s", result["phone_number"], request.is_active, admin["emp_id"])
+    write_log(APP_LOG, f"WhatsApp report number {result['phone_number']} set active={request.is_active} by {admin['emp_id']}")
     return result
 
 
 @app.delete("/superadmin/whatsapp-numbers/{number_id}")
 def remove_whatsapp_number(number_id: int, admin: dict = Depends(require_superadmin)):
     result = reports_service.remove_number(admin, number_id)
-    logger.info("WhatsApp report number %s removed by %s", result["phone_number"], admin["emp_id"])
+    write_log(APP_LOG, f"WhatsApp report number {result['phone_number']} removed by {admin['emp_id']}")
     return {"message": "The number was removed."}
 
 
@@ -759,21 +775,21 @@ def admin_attendance_settings(hr_employee: dict = Depends(require_hr)):
 @app.post("/admin/attendance-settings/network-check")
 def admin_set_network_check(request: NetworkCheckRequest, hr_employee: dict = Depends(require_hr)):
     result = attendance_service.set_network_check(hr_employee, request.enabled)
-    logger.info("Network check set to %s by %s", request.enabled, hr_employee["emp_id"])
+    write_log(APP_LOG, f"Network check set to {request.enabled} by {hr_employee['emp_id']}")
     return result
 
 
 @app.post("/admin/office-networks")
 def admin_add_office_network(request: OfficeNetworkRequest, hr_employee: dict = Depends(require_hr)):
     result = attendance_service.add_office_network(hr_employee, request.label, request.cidr)
-    logger.info("Office network %s (%s) added by %s", result["label"], result["cidr"], hr_employee["emp_id"])
+    write_log(APP_LOG, f"Office network {result['label']} ({result['cidr']}) added by {hr_employee['emp_id']}")
     return result
 
 
 @app.post("/admin/office-networks/{network_id}/active")
 def admin_set_office_network_active(network_id: int, request: OfficeNetworkActiveRequest, hr_employee: dict = Depends(require_hr)):
     result = attendance_service.set_office_network_active(hr_employee, network_id, request.is_active)
-    logger.info("Office network %s set active=%s by %s", network_id, request.is_active, hr_employee["emp_id"])
+    write_log(APP_LOG, f"Office network {network_id} set active={request.is_active} by {hr_employee['emp_id']}")
     return result
 
 
@@ -827,7 +843,7 @@ async def upload_leave_document(request: Request, filename: str = Query(min_leng
     try:
         await run_in_threadpool(storage_store.upload_file, storage_store.LEAVE_DOCUMENTS_BUCKET, document_path, file_bytes, content_type)
     except Exception:
-        logger.exception("Document upload failed")
+        write_log(ERROR_LOG, "Document upload failed", log_level=logging.ERROR, exc_info=True)
         raise HTTPException(status_code=502, detail="The document could not be saved right now. Please try again.")
     return {"document_path": document_path}
 
@@ -864,7 +880,7 @@ def leave_approvals(employee: dict = Depends(get_ready_employee)):
 @app.post("/leave/{leave_id}/decision")
 def decide_leave(leave_id: int, request: LeaveDecisionRequest, employee: dict = Depends(get_ready_employee)):
     updated_row = leave_service.decide_leave(employee, leave_id, request.decision, request.note)
-    logger.info("Leave %s %s by %s", leave_id, request.decision, employee["emp_id"])
+    write_log(APP_LOG, f"Leave {leave_id} {request.decision} by {employee['emp_id']}")
     return {"leave_id": updated_row["id"], "status": updated_row["status"]}
 
 
@@ -899,9 +915,9 @@ async def upload_payslip(request: Request, emp_id: str = Query(min_length=1, max
         await run_in_threadpool(storage_store.upload_file, payroll_service.PAYSLIPS_BUCKET, file_path, file_bytes, "application/pdf")
         await run_in_threadpool(payroll_store.save_payslip, details["id"], pay_month, net_pay, file_path)
     except Exception:
-        logger.exception("Payslip upload failed")
+        write_log(ERROR_LOG, "Payslip upload failed", log_level=logging.ERROR, exc_info=True)
         raise HTTPException(status_code=502, detail="The payslip could not be saved right now. Please try again.")
-    logger.info("Payslip %s for %s uploaded by %s", month, details["emp_id"], hr_employee["emp_id"])
+    write_log(APP_LOG, f"Payslip {month} for {details['emp_id']} uploaded by {hr_employee['emp_id']}")
     return {"emp_id": details["emp_id"], "month": month, "message": "Payslip saved."}
 
 
@@ -954,14 +970,14 @@ async def upload_shared_document(request: Request, filename: str = Query(min_len
     try:
         await run_in_threadpool(storage_store.upload_file, storage_store.SHARED_DOCUMENTS_BUCKET, storage_path, file_bytes, content_type)
     except Exception:
-        logger.exception("Shared document upload failed")
+        write_log(ERROR_LOG, "Shared document upload failed", log_level=logging.ERROR, exc_info=True)
         raise HTTPException(status_code=502, detail="The document could not be saved right now. Please try again.")
 
     saved = await run_in_threadpool(documents_store.insert_document, {
         "owner_id": employee["employee_id"], "original_filename": filename, "storage_path": storage_path,
         "content_type": content_type, "size_bytes": len(file_bytes),
     })
-    logger.info("Shared document %s uploaded by %s", saved["id"], employee["emp_id"])
+    write_log(APP_LOG, f"Shared document {saved['id']} uploaded by {employee['emp_id']}")
     return {"id": saved["id"], "original_filename": saved["original_filename"], "message": "Document uploaded."}
 
 
@@ -1018,9 +1034,9 @@ async def delete_shared_document(document_id: int, employee: dict = Depends(get_
     try:
         await run_in_threadpool(storage_store.delete_file, storage_store.SHARED_DOCUMENTS_BUCKET, document["storage_path"])
     except Exception:
-        logger.exception("Could not delete the shared document's stored file (the record is still removed)")
+        write_log(ERROR_LOG, "Could not delete the shared document's stored file (the record is still removed)", log_level=logging.ERROR, exc_info=True)
     await run_in_threadpool(documents_store.delete_document, document_id)
-    logger.info("Shared document %s deleted by %s", document_id, employee["emp_id"])
+    write_log(APP_LOG, f"Shared document {document_id} deleted by {employee['emp_id']}")
     return {"message": "Document deleted."}
 
 
@@ -1084,7 +1100,7 @@ async def upload_message_attachment(request: Request, filename: str = Query(min_
     try:
         await run_in_threadpool(storage_store.upload_file, storage_store.DIRECT_MESSAGE_ATTACHMENTS_BUCKET, attachment_path, file_bytes, content_type)
     except Exception:
-        logger.exception("Message attachment upload failed")
+        write_log(ERROR_LOG, "Message attachment upload failed", log_level=logging.ERROR, exc_info=True)
         raise HTTPException(status_code=502, detail="The file could not be saved right now. Please try again.")
     return {"attachment_path": attachment_path, "attachment_filename": filename, "attachment_content_type": content_type}
 

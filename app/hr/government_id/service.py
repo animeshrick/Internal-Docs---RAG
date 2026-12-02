@@ -23,8 +23,7 @@ from app.hr.attendance import store as attendance_store
 from app.hr.employees import store as employee_store
 from app.hr.government_id import store as government_id_store
 from app.hr.superadmin import store as superadmin_store
-
-logger = logging.getLogger(__name__)
+from app.core.logs import APP_LOG, ERROR_LOG, write_log
 
 AADHAAR = "aadhaar"
 PAN = "pan"
@@ -221,7 +220,7 @@ def submit(employee, id_type, raw_number, front_image_path, back_image_path=None
         "front_content_type": front_content_type,
         "back_content_type": back_content_type,
     })
-    logger.info("Government ID (%s) submitted by %s", id_type, employee["emp_id"])
+    write_log(APP_LOG, f"Government ID ({id_type}) submitted by {employee['emp_id']}")
     return {
         "submitted": True,
         "id_type": id_type,
@@ -252,7 +251,7 @@ def write_audit_entry(admin, target, action, details):
             "action": action, "details": details,
         })
     except Exception:
-        logger.exception("Could not save the super admin audit entry for %s on %s", action, target["emp_id"])
+        write_log(ERROR_LOG, f"Could not save the super admin audit entry for {action} on {target['emp_id']}", log_level=logging.ERROR, exc_info=True)
 
 
 def list_submission_states(admin):
@@ -343,6 +342,6 @@ def clear(admin, emp_id_text):
 
     government_id_store.delete_government_id(target["id"])
     write_audit_entry(admin, target, "government_id_cleared", {"id_type": row["id_type"], "ended_with": row["id_number_last4"]})
-    logger.info("Government ID of %s cleared by %s", target["emp_id"], admin["emp_id"])
+    write_log(APP_LOG, f"Government ID of {target['emp_id']} cleared by {admin['emp_id']}")
     return {"emp_id": target["emp_id"], "full_name": target["full_name"],
             "message": f"{target['full_name']} will be asked for a new government ID at their next login."}

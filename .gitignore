@@ -18,6 +18,9 @@ __pycache__/
 # Backups made while fixing raw files
 data/backup/
 
+# The server's own log files (see app/core/logs.py)
+data/logs/
+
 # Local state / caches
 *.state.json
 .cache/

@@ -60,7 +60,7 @@ DOWNTIME_MESSAGE = "This page is down for planned maintenance right now. Please 
 
 def page_key_for_path(path):
     """Which downtime page key (if any) a request path belongs to, or None if it is never
-    gated - /health, /login, /change-password, and /system/downtime itself always go through."""
+    gated - /health, /version, /login, /change-password, and /system/downtime itself always go through."""
     for prefix, page_key in _PAGE_KEY_BY_PATH_PREFIX:
         if path == prefix or path.startswith(prefix + "/"):
             return page_key

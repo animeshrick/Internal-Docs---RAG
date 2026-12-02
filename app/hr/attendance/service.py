@@ -285,6 +285,8 @@ def build_day_entry(day, row, holiday_name, leave_row, leave_types, today):
         entry["status"] = "holiday"
     elif leave_row is not None:
         entry["status"] = "wfh" if leave_row["leave_type"] == "wfh" else "on_leave"
+    elif day > today:
+        entry["status"] = "upcoming"                   # a working day that has not come yet: never "absent"
     elif day == today:
         entry["status"] = "not_checked_in"
     else:
@@ -440,8 +442,9 @@ def find_checkout_candidates(today):
 
 
 # ------------------------------------------------------------------ calendars (mine, one person, a whole day of the team)
-def parse_month(month_text):
-    """'2026-11' (or nothing = this month) -> (first day, last day up to today). A future month is refused."""
+def parse_month(month_text, include_upcoming_days=False):
+    """'2026-11' (or nothing = this month) -> (first day, last day). The last day is today for the current month,
+    unless include_upcoming_days is set: then it is the last day of the month. A future month is refused."""
     today = get_today()
     try:
         first_day = date.fromisoformat(f"{month_text}-01") if month_text else today.replace(day=1)
@@ -450,21 +453,26 @@ def parse_month(month_text):
     if first_day > today:
         raise AttendanceError("That month has not started yet.")
     next_month_start = (first_day.replace(day=28) + timedelta(days=4)).replace(day=1)
-    return first_day, min(next_month_start - timedelta(days=1), today)
+    month_end = next_month_start - timedelta(days=1)
+    return first_day, (month_end if include_upcoming_days else min(month_end, today))
 
 
-def get_month_view(person, month_text):
-    """The calendar and summary of one person (the caller already checked that the viewer may see them)."""
-    first_day, last_day = parse_month(month_text)
+def get_month_view(person, month_text, include_upcoming_days=False):
+    """The calendar and summary of one person (the caller already checked that the viewer may see them).
+    With include_upcoming_days the calendar lists every day of the month; days after today are weekends, holidays,
+    approved leave or WFH as planned, and "upcoming" for the rest. The summary always counts only days up to today."""
+    first_day, last_day = parse_month(month_text, include_upcoming_days)
     data = load_calendar_data([person["employee_id"]], first_day, last_day)
-    entries = build_entries_for_person(person["employee_id"], first_day, last_day, data, get_today())
+    today = get_today()
+    entries = build_entries_for_person(person["employee_id"], first_day, last_day, data, today)
+    counted = [entry for entry in entries if entry["date"] <= today.isoformat()]
     return {"emp_id": person["emp_id"], "full_name": person["full_name"], "month": first_day.strftime("%Y-%m"),
-            "days": entries, "summary": build_summary(entries)}
+            "days": entries, "summary": build_summary(counted)}
 
 
 def get_my_month(employee, month_text):
     require_attendance(employee)
-    return get_month_view(employee, month_text)
+    return get_month_view(employee, month_text, include_upcoming_days=True)
 
 
 def get_person_month(viewer, emp_id_text, month_text):
@@ -474,7 +482,7 @@ def get_person_month(viewer, emp_id_text, month_text):
     person = normalise_person(found) if found else None
     if person is None or person["employee_id"] == viewer["employee_id"] or not can_view(viewer, person):
         raise AttendanceError("Employee not found.", 404)
-    return get_month_view(person, month_text)
+    return get_month_view(person, month_text, include_upcoming_days=True)
 
 
 def get_team_day(viewer, day_text):
@@ -718,7 +726,7 @@ def decide_correction(viewer, correction_id, decision, note=None):
 def describe_entry_line(entry):
     status_names = {"present": "present", "half_day": "half day", "absent": "absent", "incomplete": "check-out missing",
                     "on_leave": "on leave", "wfh": "working from home", "holiday": "holiday", "weekend": "weekend",
-                    "checked_in": "checked in, not out yet", "not_checked_in": "not checked in yet"}
+                    "checked_in": "checked in, not out yet", "not_checked_in": "not checked in yet", "upcoming": "upcoming"}
     parts = [status_names[entry["status"]]]
     if entry["check_in_at"]:
         parts.append(f"in {format_clock(entry['check_in_at'])}" + (f", out {format_clock(entry['check_out_at'])}" if entry["check_out_at"] else ""))

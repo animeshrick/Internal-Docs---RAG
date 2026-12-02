@@ -20,8 +20,7 @@ from app.hr.leave import service as leave_service
 from app.hr.leave import store as leave_store
 from app.hr.leave.service import LeaveError
 from app.hr.superadmin import store as superadmin_store
-
-logger = logging.getLogger(__name__)
+from app.core.logs import ERROR_LOG, write_log
 
 SUPERADMIN_NOTE = "Applied by super admin"
 
@@ -81,7 +80,7 @@ def record_audit_entry(admin, person, action, details):
             "action": action, "details": details,
         })
     except Exception:
-        logger.exception("Could not save the super admin audit entry for %s on %s", action, person["emp_id"])
+        write_log(ERROR_LOG, f"Could not save the super admin audit entry for {action} on {person['emp_id']}", log_level=logging.ERROR, exc_info=True)
 
 
 def apply_leave(admin, emp_id_text, leave_type_code, start_date, end_date, day_type, reason):
@@ -164,7 +163,7 @@ def record_company_audit_entry(admin, action, details):
             "action": action, "details": details,
         })
     except Exception:
-        logger.exception("Could not save the super admin audit entry for %s", action)
+        write_log(ERROR_LOG, f"Could not save the super admin audit entry for {action}", log_level=logging.ERROR, exc_info=True)
 
 
 def clean_holiday_name(name_text):

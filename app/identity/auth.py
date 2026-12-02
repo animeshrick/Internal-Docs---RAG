@@ -17,7 +17,6 @@ How login works:
 The database is only touched through app/hr/employees/store.py.
 """
 import hashlib
-import logging
 import re
 import secrets
 from datetime import date, datetime, timedelta, timezone
@@ -28,8 +27,7 @@ import jwt
 
 from app.hr.employees import store as employee_store
 from app.core.config import get_required_setting
-
-logger = logging.getLogger(__name__)
+from app.core.logs import APP_LOG, write_log
 
 ALLOWED_ROLES = ("employee", "hr", "ceo", "pm", "superadmin")      # pm = project manager: approves leave, but has no HR powers
 HR_LEVEL_ROLES = ("hr", "superadmin")      # a super admin can do everything HR can, and more (see hr/superadmin)
@@ -358,18 +356,18 @@ def find_employee_for_whatsapp(phone_number):
     """
     suffix = phone_suffix_of(phone_number)
     if not suffix:
-        logger.info("WhatsApp reset: sender had fewer than ten digits")
+        write_log(APP_LOG, "WhatsApp reset: sender had fewer than ten digits")
         raise AuthError(404, WHATSAPP_UNKNOWN_NUMBER_MESSAGE, "unknown_number")
 
     record = employee_store.find_employee_with_login(phone_suffix=suffix)
     if record is None:
-        logger.info("WhatsApp reset: no employee row with a phone ending %s", suffix[-4:])
+        write_log(APP_LOG, f"WhatsApp reset: no employee row with a phone ending {suffix[-4:]}")
         raise AuthError(404, WHATSAPP_UNKNOWN_NUMBER_MESSAGE, "unknown_number")
     if record["login"] is None:
-        logger.info("WhatsApp reset: employee %s has no login row yet", record["emp_id"])
+        write_log(APP_LOG, f"WhatsApp reset: employee {record['emp_id']} has no login row yet")
         raise AuthError(404, WHATSAPP_UNKNOWN_NUMBER_MESSAGE, "unknown_number")
     if not record["is_active"]:
-        logger.info("WhatsApp reset: employee %s is not active", record["emp_id"])
+        write_log(APP_LOG, f"WhatsApp reset: employee {record['emp_id']} is not active")
         raise AuthError(404, WHATSAPP_UNKNOWN_NUMBER_MESSAGE, "unknown_number")
 
     if is_locked(record["login"]):

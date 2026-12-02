@@ -10,8 +10,7 @@ import logging
 
 from app.core.config import get_setting
 from app.hr.leave.service import COMPANY_TIME_ZONE
-
-logger = logging.getLogger(__name__)
+from app.core.logs import ERROR_LOG, SCHEDULER_LOG, write_log
 
 REPORT_HOURS = (11, 17)   # 11am and 5pm, India time
 
@@ -24,18 +23,18 @@ def run_report_job():
     results = reports_service.send_daily_report()
     failed = [result for result in results if not result["ok"]]
     if failed:
-        logger.error("WhatsApp HR report: %d of %d number(s) failed: %s", len(failed), len(results), failed)
+        write_log(ERROR_LOG, f"WhatsApp HR report: {len(failed)} of {len(results)} number(s) failed: {failed}", log_level=logging.ERROR)
     elif results:
-        logger.info("WhatsApp HR report sent to %d number(s).", len(results))
+        write_log(SCHEDULER_LOG, f"WhatsApp HR report sent to {len(results)} number(s).")
     else:
-        logger.info("WhatsApp HR report: no numbers are configured, nothing sent.")
+        write_log(SCHEDULER_LOG, "WhatsApp HR report: no numbers are configured, nothing sent.")
 
 
 def start():
     """Idempotent: calling this twice (for example under --reload) does not add the job twice."""
     global _scheduler
     if get_setting("DISABLE_WHATSAPP_REPORT_SCHEDULER"):
-        logger.info("WhatsApp HR report scheduler disabled (DISABLE_WHATSAPP_REPORT_SCHEDULER is set).")
+        write_log(SCHEDULER_LOG, "WhatsApp HR report scheduler disabled (DISABLE_WHATSAPP_REPORT_SCHEDULER is set).")
         return
     if _scheduler is not None:
         return
@@ -47,7 +46,8 @@ def start():
         scheduler.add_job(run_report_job, CronTrigger(hour=hour, minute=0), id=f"whatsapp_report_{hour}", replace_existing=True)
     scheduler.start()
     _scheduler = scheduler
-    logger.info("WhatsApp HR report scheduler started (%s).", ", ".join(f"{hour}:00" for hour in REPORT_HOURS))
+    send_times = ", ".join(f"{hour}:00" for hour in REPORT_HOURS)
+    write_log(SCHEDULER_LOG, f"WhatsApp HR report scheduler started ({send_times}).")
 
 
 def stop():

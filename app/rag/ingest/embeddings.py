@@ -27,8 +27,7 @@ import requests
 from app.core.config import get_required_setting
 from app.core.supabase import build_headers, check_response, REQUEST_TIMEOUT_SECONDS
 from app.rag.ingest.index import ingest
-
-logger = logging.getLogger(__name__)
+from app.core.logs import INGEST_LOG, write_log
 
 TABLE_NAME = "hr_chunks"
 EMBEDDING_MODEL_NAME = "supabase-gte-small"
@@ -54,9 +53,7 @@ def embed_one_text(text):
             timeout=REQUEST_TIMEOUT_SECONDS,
         )
         if response.status_code in RETRY_STATUS_CODES and attempt_number < MAXIMUM_ATTEMPTS:
-            logger.warning("embedding function busy (status %s), waiting %ds (attempt %d of %d)",
-                           response.status_code, SECONDS_TO_WAIT_BEFORE_RETRY,
-                           attempt_number, MAXIMUM_ATTEMPTS)
+            write_log(INGEST_LOG, f"embedding function busy (status {response.status_code}), waiting {SECONDS_TO_WAIT_BEFORE_RETRY}s (attempt {attempt_number} of {MAXIMUM_ATTEMPTS})", log_level=logging.WARNING)
             time.sleep(SECONDS_TO_WAIT_BEFORE_RETRY)
             continue
 
@@ -73,9 +70,6 @@ def embed_documents(texts):
 
 
 if __name__ == "__main__":
-    from app.core.logs import setup_logging
-
-    setup_logging()
     ingest(
         table_name=TABLE_NAME,
         embedding_model_name=EMBEDDING_MODEL_NAME,

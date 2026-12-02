@@ -26,8 +26,7 @@ from app.core.supabase import (
     get_table_url,
     split_into_batches,
 )
-
-logger = logging.getLogger(__name__)
+from app.core.logs import INGEST_LOG, write_log
 
 # ------------------------------------------------------------------ reading
 def load_chunks(chunks_file_path=CHUNKS_FILE_PATH):
@@ -152,10 +151,9 @@ def ingest(table_name, embedding_model_name, embed_documents, batch_size, dry_ru
     chunks_to_embed = find_chunks_to_embed(chunks, existing_rows, embedding_model_name)
     stale_chunk_ids = find_stale_chunk_ids(chunks, existing_rows)
 
-    logger.info("chunks in file: %d | already up to date: %d | to embed: %d | stale to delete: %d",
-                len(chunks), len(chunks) - len(chunks_to_embed), len(chunks_to_embed), len(stale_chunk_ids))
+    write_log(INGEST_LOG, f"chunks in file: {len(chunks)} | already up to date: {len(chunks) - len(chunks_to_embed)} | to embed: {len(chunks_to_embed)} | stale to delete: {len(stale_chunk_ids)}")
     if dry_run:
-        logger.info("dry run: nothing was changed")
+        write_log(INGEST_LOG, "dry run: nothing was changed")
         return
 
     if stale_chunk_ids:
@@ -167,11 +165,10 @@ def ingest(table_name, embedding_model_name, embed_documents, batch_size, dry_ru
         rows = [build_row(chunk, vector, embedding_model_name)
                 for chunk, vector in zip(batch_of_chunks, embedding_vectors)]
         upsert_rows(table_name, rows)   # saved batch by batch, so a crash can be resumed by running again
-        logger.info("batch %d: saved %d chunks", batch_number, len(rows))
+        write_log(INGEST_LOG, f"batch {batch_number}: saved {len(rows)} chunks")
 
     rows_in_supabase = count_rows(table_name)
     if rows_in_supabase == len(chunks):
-        logger.info("rows in Supabase: %d, as expected", rows_in_supabase)
+        write_log(INGEST_LOG, f"rows in Supabase: {rows_in_supabase}, as expected")
     else:
-        logger.warning("rows in Supabase: %d but chunks.jsonl has %d. Check for chunks with a status you "
-                       "filtered out, or run again.", rows_in_supabase, len(chunks))
+        write_log(INGEST_LOG, f"rows in Supabase: {rows_in_supabase} but chunks.jsonl has {len(chunks)}. Check for chunks with a status you filtered out, or run again.", log_level=logging.WARNING)

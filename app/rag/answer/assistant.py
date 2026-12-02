@@ -15,7 +15,6 @@ llm.py answers policy questions from the documents. This file sits in front of i
        (hr/leave/service.py), and every tool works only on the logged-in employee's own data.
 """
 import json
-import logging
 import re
 from datetime import date
 
@@ -30,8 +29,7 @@ from app.hr.leave.service import LeaveError
 from app.core import claude as claude_client
 from app.rag.answer.llm import ANSWER_MAX_TOKENS, ANSWER_MODEL_NAME, ANSWER_SYSTEM_PROMPT, CITATION_PATTERN, NUMBER_OF_CHUNKS_FOR_ANSWER, answer_question, build_context, call_claude, clean_answer_text, find_cited_sources
 from app.rag.answer.retriever import search_chunks
-
-logger = logging.getLogger(__name__)
+from app.core.logs import APP_LOG, write_log
 
 ROUTER_MAX_TOKENS = 800
 
@@ -515,7 +513,7 @@ def answer_chat_message(employee, question, history=None):
             arguments = json.loads(tool_calls[0]["function"].get("arguments") or "{}")
         except json.JSONDecodeError:
             arguments = {}
-        logger.info("Router picked %s with arguments %s for %r", tool_name, arguments, clean_question)
+        write_log(APP_LOG, f"Router picked {tool_name} with arguments {arguments} for {clean_question!r}")
 
         if tool_name in ("get_leave_balance", "list_my_leaves", "get_employee_info"):
             # Who may see whom is decided here, in code, before any data is read. None means "the person asking".

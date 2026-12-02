@@ -70,7 +70,7 @@ def read_own_profile(employee):
     manager = leave_store.get_employee_row(row["manager_id"]) if row.get("manager_id") else None
     return {
         "emp_id": row["emp_id"], "full_name": row["full_name"], "role": employee["role"], "dept": row["dept"],
-        "email": row["email"], "phone": row["phone"], "gender": row["gender"], "date_of_joining": row["doj"],
+        "job_summary": row.get("job_summary"), "email": row["email"], "phone": row["phone"], "gender": row["gender"], "date_of_joining": row["doj"],
         "date_of_birth": row["dob"], "address": row["full_current_address"], "emergency_contact": row["emergency_ph_no"],
         "manager_name": manager["full_name"] if manager else None, "is_active": row["is_active"],
         "image": row.get("image"),

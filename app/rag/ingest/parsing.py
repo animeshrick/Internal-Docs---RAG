@@ -17,7 +17,7 @@ from docx.oxml.ns import qn
 from docx.table import Table
 from docx.text.paragraph import Paragraph
 
-logger = logging.getLogger(__name__)
+from app.core.logs import INGEST_LOG, write_log
 
 # ---------------------------------------------------------------- constants
 HEADING_LEVELS = {"Title": 0, "Heading 1": 1, "Heading 2": 2, "Heading 3": 3}
@@ -173,7 +173,7 @@ def parse_docx(doc, doc_name):
             # Extract document ID and summary from specific styles
             if style in ("SmallTag", "Eyebrow"):  # tag line above the title, e.g. "... POLICY HR-LEAVE-001"
                 m = DOC_ID_RE.search(text)
-                logger.debug("doc code found in the tag line: %s", m.group() if m else None)
+                write_log(INGEST_LOG, f"doc code found in the tag line: {m.group() if m else None}", log_level=logging.DEBUG)
                 if m:
                     info["doc_id"] = m.group()
                 continue
@@ -262,8 +262,7 @@ def _parse_folder(folder, strict, label):
             skipped.append((path.name, "no HR doc code / metadata table - not an HR policy file"))
             continue
         docs.append(info)
-    logger.info("%s: %d docs, %d skipped [%s] from %s",
-                label, len(docs), len(skipped), ", ".join(why for _, why in skipped), folder)
+    write_log(INGEST_LOG, f"{label}: {len(docs)} docs, {len(skipped)} skipped [{', '.join(why for _, why in skipped)}] from {folder}")
     return docs, skipped
 
 
@@ -305,10 +304,8 @@ def validate(info):
 if __name__ == "__main__":
     import collections
 
-    from app.core.logs import setup_logging
     from app.core.paths import RAW_DOCS_DIR
 
-    setup_logging()
     docs, skipped = parse_folder(RAW_DOCS_DIR)
     for d in docs:
         counts = dict(collections.Counter(b["type"] for b in d["blocks"]))

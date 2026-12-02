@@ -20,8 +20,7 @@ from datetime import datetime, timedelta
 
 from app.core.config import get_setting
 from app.hr.leave.service import COMPANY_TIME_ZONE
-
-logger = logging.getLogger(__name__)
+from app.core.logs import ERROR_LOG, SCHEDULER_LOG, write_log
 
 REMINDER_HOUR = 19
 REMINDER_MINUTE = 30
@@ -60,17 +59,16 @@ def run_checkout_reminder_job():
         try:
             chat_store.save_assistant_message(person["id"], CHECKOUT_PROMPT_TEXT, attendance_service.get_now())
         except Exception:
-            logger.exception("Could not save the checkout reminder chat message for employee %s", person["emp_id"])
+            write_log(ERROR_LOG, f"Could not save the checkout reminder chat message for employee {person['emp_id']}", log_level=logging.ERROR, exc_info=True)
         asked += 1
-    logger.info("Checkout reminder: asked %d of %d checked-in-and-not-out people (%d skipped, already mid-chat).",
-                asked, len(candidates), skipped_busy)
+    write_log(SCHEDULER_LOG, f"Checkout reminder: asked {asked} of {len(candidates)} checked-in-and-not-out people ({skipped_busy} skipped, already mid-chat).")
 
 
 def start():
     """Idempotent: calling this twice (for example under --reload) does not add the job twice."""
     global _scheduler
     if get_setting("DISABLE_CHECKOUT_REMINDER_SCHEDULER"):
-        logger.info("Checkout reminder scheduler disabled (DISABLE_CHECKOUT_REMINDER_SCHEDULER is set).")
+        write_log(SCHEDULER_LOG, "Checkout reminder scheduler disabled (DISABLE_CHECKOUT_REMINDER_SCHEDULER is set).")
         return
     if _scheduler is not None:
         return
@@ -82,7 +80,7 @@ def start():
                       id="checkout_reminder", replace_existing=True)
     scheduler.start()
     _scheduler = scheduler
-    logger.info("Checkout reminder scheduler started (%02d:%02d).", REMINDER_HOUR, REMINDER_MINUTE)
+    write_log(SCHEDULER_LOG, f"Checkout reminder scheduler started ({REMINDER_HOUR:02d}:{REMINDER_MINUTE:02d}).")
 
 
 def stop():

@@ -8,6 +8,8 @@ from app.core.supabase import flatten_role, read_rows
 
 PROFILE_COLUMNS = ("id,emp_id,full_name,email,phone,dept,dob,doj,gender,manager_id,is_active,is_confidential,"
                    "full_current_address,emergency_ph_no,image,employee_auth(role)")
+# The profile page falls back to the job title (job_summary) when there is no department, so only that read asks for it.
+OWN_PROFILE_COLUMNS = PROFILE_COLUMNS + ",job_summary"
 
 
 def build_emp_id_variants(text):
@@ -33,7 +35,7 @@ def find_employee(person_text):
 
 
 def get_profile(employee_id):
-    rows = read_rows("employee", {"select": PROFILE_COLUMNS, "id": f"eq.{employee_id}", "limit": 1}, "Reading the employee")
+    rows = read_rows("employee", {"select": OWN_PROFILE_COLUMNS, "id": f"eq.{employee_id}", "limit": 1}, "Reading the employee")
     return flatten_role(rows[0]) if rows else None
 
 

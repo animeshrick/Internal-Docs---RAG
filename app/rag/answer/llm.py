@@ -18,7 +18,6 @@ are both just aliases for it, kept so the rest of this file (and its tests) can 
 Try it from the terminal:
     python -m app.rag.answer.llm "Can I use ChatGPT for work?"
 """
-import logging
 import re
 import sys
 
@@ -27,7 +26,6 @@ import requests
 from app.core import claude as claude_client
 from app.rag.answer.retriever import search_chunks
 
-logger = logging.getLogger(__name__)
 
 # Both kept as the one configured model (app.core.claude.CLAUDE_MODEL_NAME) - see the module
 # docstring above. Call sites still pass one of these, in case Haiku is ever split into tiers again.
@@ -191,8 +189,5 @@ def print_answer(result):
 
 
 if __name__ == "__main__":
-    from app.core.logs import setup_logging
-
-    setup_logging()
     question_from_user = " ".join(sys.argv[1:]) or "Can I use ChatGPT for work?"
     print_answer(answer_question(question_from_user))

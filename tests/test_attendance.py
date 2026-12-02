@@ -208,7 +208,8 @@ def test_the_month_calendar_and_summary(database):
     database.set_time("10:05")
     month = service.get_my_month(EMPLOYEE, "2026-11")
     by_date = {day["date"]: day for day in month["days"]}
-    assert len(month["days"]) == 12                                         # 1 to 12 November: nothing after today
+    assert len(month["days"]) == 30                                         # the whole month, today is the 12th
+    assert all(by_date[f"2026-11-{number:02d}"]["status"] in ("upcoming", "weekend") for number in range(13, 31))
     assert [by_date[day]["status"] for day in ("2026-11-01", "2026-11-02", "2026-11-03", "2026-11-04", "2026-11-05", "2026-11-06")] == \
         ["weekend", "present", "half_day", "on_leave", "absent", "holiday"]
     assert by_date["2026-11-04"]["note"] == "Casual Leave (full day)" and by_date["2026-11-06"]["note"] == "Founders Day"
@@ -231,6 +232,58 @@ def test_wfh_shows_in_the_month_calendar_and_summary_separately_from_leave(datab
     summary = month["summary"]
     assert summary["on_leave"] == 1
     assert summary["wfh"] == 1
+
+
+def test_the_month_calendar_lists_every_day_and_marks_the_days_to_come_as_upcoming(database):
+    database.leaves.append({"employee_id": 3, "leave_type": "casual", "start_date": "2026-11-17", "end_date": "2026-11-17", "day_type": "full"})
+    database.leaves.append({"employee_id": 3, "leave_type": "wfh", "start_date": "2026-11-18", "end_date": "2026-11-18", "day_type": "full"})
+    database.holidays["2026-11-20"] = "Founders Day"
+    database.set_time("10:05")                                              # today is Thursday 12 November
+    month = service.get_my_month(EMPLOYEE, "2026-11")
+    by_date = {day["date"]: day for day in month["days"]}
+    assert len(month["days"]) == 30 and month["days"][-1]["date"] == "2026-11-30"
+    assert by_date["2026-11-12"]["status"] == "not_checked_in"              # today is not "upcoming"
+    assert by_date["2026-11-13"]["status"] == "upcoming" and by_date["2026-11-16"]["status"] == "upcoming"
+    assert by_date["2026-11-14"]["status"] == "weekend" and by_date["2026-11-15"]["status"] == "weekend"
+    assert by_date["2026-11-17"]["status"] == "on_leave" and by_date["2026-11-17"]["note"] == "Casual Leave (full day)"
+    assert by_date["2026-11-18"]["status"] == "wfh"
+    assert by_date["2026-11-20"]["status"] == "holiday" and by_date["2026-11-20"]["note"] == "Founders Day"
+    assert by_date["2026-11-30"]["status"] == "upcoming"
+    assert not any(day["status"] == "absent" for day in month["days"] if day["date"] > "2026-11-12")
+
+
+def test_days_to_come_do_not_change_the_summary_numbers(database):
+    database.leaves.append({"employee_id": 3, "leave_type": "casual", "start_date": "2026-11-17", "end_date": "2026-11-17", "day_type": "full"})
+    database.holidays["2026-11-20"] = "Founders Day"
+    work_day(database, "10:00", "19:00", "2026-11-02")
+    database.set_time("10:05")
+    summary = service.get_my_month(EMPLOYEE, "2026-11")["summary"]
+    assert "upcoming" not in summary
+    assert (summary["present"], summary["on_leave"], summary["holiday"], summary["weekend"]) == (1, 0, 0, 3)   # Sun 1, Sat 7, Sun 8 Nov; nothing after the 12th
+    assert summary["not_checked_in"] == 1 and summary["absent"] == 7
+
+
+def test_the_person_view_of_hr_also_lists_the_whole_month(database):
+    database.set_time("10:05")
+    month = service.get_person_month(HR, "EMP-3", "2026-11")
+    assert len(month["days"]) == 30
+    assert month["days"][-1]["status"] == "upcoming"
+
+
+def test_a_past_month_is_unchanged_and_has_no_upcoming_days(database):
+    database.set_time("10:05", "2026-12-02")
+    month = service.get_my_month(EMPLOYEE, "2026-11")
+    assert len(month["days"]) == 30
+    assert not any(day["status"] == "upcoming" for day in month["days"])
+    assert month["days"][-1]["status"] == "absent"                          # 30 November was a Monday, nobody came
+
+
+def test_the_chat_answer_still_covers_days_up_to_today_only(database):
+    database.set_time("10:05")
+    text = service.build_chat_text(EMPLOYEE, "", "2026-11")
+    assert "days up to today only" in text
+    assert "2026-11-13" not in text and "2026-11-30" not in text and "upcoming" not in text
+    assert "2026-11-12" in text
 
 
 def test_a_future_or_unreadable_month_is_refused(database):
