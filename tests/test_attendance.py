@@ -108,16 +108,41 @@ def test_a_half_day_of_leave_still_allows_a_check_in(database):
     assert service.check_in(EMPLOYEE, LOCAL_IP)["status"] == "checked_in"
 
 
-def test_no_check_in_on_a_day_of_wfh(database):
-    database.leaves.append({"employee_id": 3, "leave_type": "wfh", "start_date": "2026-11-12", "end_date": "2026-11-12", "day_type": "full"})
+def test_a_day_of_wfh_still_allows_a_check_in_and_it_is_optional(database):
+    database.wfh.append({"employee_id": 3, "start_date": "2026-11-12", "end_date": "2026-11-12", "day_type": "full"})
     database.set_time("10:00")
-    with pytest.raises(AttendanceError, match="working from home"):
-        service.check_in(EMPLOYEE, LOCAL_IP)
+    state = service.get_today_state(EMPLOYEE)
+    assert state["can_check_in"] is True and "working from home" in state["day_note"]
+    assert service.check_in(EMPLOYEE, LOCAL_IP)["status"] == "checked_in"
 
 
 def test_a_half_day_of_wfh_still_allows_a_check_in(database):
-    database.leaves.append({"employee_id": 3, "leave_type": "wfh", "start_date": "2026-11-12", "end_date": "2026-11-12", "day_type": "half"})
+    database.wfh.append({"employee_id": 3, "start_date": "2026-11-12", "end_date": "2026-11-12", "day_type": "half"})
     assert service.check_in(EMPLOYEE, LOCAL_IP)["status"] == "checked_in"
+
+
+def test_the_office_network_is_not_needed_on_a_day_of_wfh(database):
+    database.settings["network_check_enabled"] = True
+    database.networks.append({"id": 50, "label": "Office", "cidr": "203.0.113.0/24"})
+    with pytest.raises(AttendanceError, match="office network"):
+        service.check_in(EMPLOYEE, "198.51.100.7")                 # at home, no WFH approved: refused
+    database.wfh.append({"employee_id": 3, "start_date": "2026-11-12", "end_date": "2026-11-12", "day_type": "full"})
+    assert service.check_in(EMPLOYEE, "198.51.100.7")["status"] == "checked_in"
+    database.set_time("19:00")
+    assert service.check_out(EMPLOYEE, "198.51.100.7")["status"] == "present"
+
+
+def test_a_check_in_that_ends_short_or_without_a_check_out_still_counts_as_wfh(database):
+    database.wfh.append({"employee_id": 3, "start_date": "2026-11-10", "end_date": "2026-11-11", "day_type": "full"})
+    for day_text, check_out in (("2026-11-10", None), ("2026-11-11", "11:00")):
+        database.set_time("10:00", day_text)
+        service.check_in(EMPLOYEE, LOCAL_IP)
+        if check_out:
+            database.set_time(check_out, day_text)
+            service.check_out(EMPLOYEE, LOCAL_IP)
+    database.set_time("10:05")
+    by_date = {day["date"]: day for day in service.get_my_month(EMPLOYEE, "2026-11")["days"]}
+    assert by_date["2026-11-10"]["status"] == "wfh" and by_date["2026-11-11"]["status"] == "wfh"
 
 
 def test_the_ceo_and_the_cto_have_no_attendance(database):
@@ -223,7 +248,7 @@ def test_the_month_calendar_and_summary(database):
 
 def test_wfh_shows_in_the_month_calendar_and_summary_separately_from_leave(database):
     database.leaves.append({"employee_id": 3, "leave_type": "casual", "start_date": "2026-11-04", "end_date": "2026-11-04", "day_type": "full"})
-    database.leaves.append({"employee_id": 3, "leave_type": "wfh", "start_date": "2026-11-05", "end_date": "2026-11-05", "day_type": "full"})
+    database.wfh.append({"employee_id": 3, "start_date": "2026-11-05", "end_date": "2026-11-05", "day_type": "full"})
     database.set_time("10:05")
     month = service.get_my_month(EMPLOYEE, "2026-11")
     by_date = {day["date"]: day for day in month["days"]}
@@ -236,7 +261,7 @@ def test_wfh_shows_in_the_month_calendar_and_summary_separately_from_leave(datab
 
 def test_the_month_calendar_lists_every_day_and_marks_the_days_to_come_as_upcoming(database):
     database.leaves.append({"employee_id": 3, "leave_type": "casual", "start_date": "2026-11-17", "end_date": "2026-11-17", "day_type": "full"})
-    database.leaves.append({"employee_id": 3, "leave_type": "wfh", "start_date": "2026-11-18", "end_date": "2026-11-18", "day_type": "full"})
+    database.wfh.append({"employee_id": 3, "start_date": "2026-11-18", "end_date": "2026-11-18", "day_type": "full"})
     database.holidays["2026-11-20"] = "Founders Day"
     database.set_time("10:05")                                              # today is Thursday 12 November
     month = service.get_my_month(EMPLOYEE, "2026-11")

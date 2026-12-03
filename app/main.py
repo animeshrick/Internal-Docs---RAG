@@ -43,6 +43,11 @@ Endpoints:
     POST /leave/{id}/decision             approve or reject (reporting manager or HR)
     GET  /leave/{id}/document-url         temporary link to a leave document
     POST /pending-actions/{id}/document   attach an uploaded document to the leave waiting for "yes"
+    POST /wfh/apply                       ask to work from home (not leave: its own requests, no balance)
+    GET  /wfh/mine                        my work from home requests
+    POST /wfh/{id}/cancel                 cancel my request while it is still pending
+    GET  /wfh/approvals                   requests waiting for the super admin (everyone else gets an empty list)
+    POST /wfh/{id}/decision               approve or reject (super admin only)
     POST /payroll/payslips                HR only: upload a payslip PDF for an employee and month
     GET  /payroll/payslips/mine/years     every year from my joining year to the current year
     GET  /payroll/payslips/mine           January-December of one year (default: current year), whether a payslip exists for each month
@@ -146,6 +151,7 @@ from app.api.requests import (
     SendMessageRequest,
     WhatsAppNumberActiveRequest,
     WhatsAppNumberRequest,
+    WfhApplyRequest,
 )
 from app.api.responses import (
     AttendanceCorrection,
@@ -176,6 +182,7 @@ from app.hr.employees import service as employees_service
 from app.hr.government_id import service as government_id_service
 from app.hr.leave import service as leave_service
 from app.hr.leave import store as leave_store
+from app.hr.wfh import service as wfh_service
 from app.hr.messages import service as messages_service
 from app.hr.payroll import service as payroll_service
 from app.hr.payroll import store as payroll_store
@@ -190,6 +197,7 @@ from app.hr.superadmin import service as superadmin_service
 from app.identity.auth import HR_LEVEL_ROLES, AuthError
 from app.hr.attendance.service import AttendanceError
 from app.hr.leave.service import LeaveError
+from app.hr.wfh.service import WfhError
 from app.hr.payroll.service import PayrollError
 from app.hr.reports.service import ReportError
 from app.hr.government_id.service import GovernmentIdError
@@ -270,6 +278,12 @@ def handle_government_id_error(request, error):
 def handle_report_error(request, error):
     """A broken WhatsApp-report rule (for example "already 10 numbers") becomes a normal JSON error."""
     return JSONResponse(status_code=error.status_code, content={"detail": error.message, "code": "report_rule"})
+
+
+@app.exception_handler(WfhError)
+def handle_wfh_error(request, error):
+    """A broken work from home rule (for example "weekend dates") becomes a normal JSON error."""
+    return JSONResponse(status_code=error.status_code, content={"detail": error.message, "code": "wfh_rule"})
 
 
 @app.exception_handler(Exception)
@@ -896,6 +910,41 @@ def attach_document(action_id: int, request: AttachDocumentRequest, employee: di
     """The employee uploaded a document while the chat waits for "yes"."""
     leave_service.attach_document_to_action(load_employee_row(employee), action_id, request.document_path)
     return {"message": "Document added. Reply yes in the chat to confirm your leave."}
+
+
+# ------------------------------------------------------------------ work from home (website)
+# Not leave: its own table and rules (app/hr/wfh). The super admin decides, like leave.
+@app.post("/wfh/apply")
+def apply_wfh(request: WfhApplyRequest, employee: dict = Depends(get_ready_employee)):
+    wfh_service.refuse_superadmin(employee)
+    result = wfh_service.apply_on_website(load_employee_row(employee), request.start_date, request.end_date, request.day_type, request.reason)
+    return {"wfh_id": result["wfh"]["id"], "status": "pending", "approver": result["approver_name"],
+            "message": f"Your request was sent to {result['approver_name']} for approval."}
+
+
+@app.get("/wfh/mine")
+def my_wfh_requests(status: Literal["pending", "approved", "rejected", "cancelled"] | None = None,
+                    employee: dict = Depends(get_ready_employee)):
+    return wfh_service.list_my_requests(employee["employee_id"], status)
+
+
+@app.post("/wfh/{wfh_id}/cancel")
+def cancel_my_wfh(wfh_id: int, employee: dict = Depends(get_ready_employee)):
+    wfh_service.cancel_wfh(load_employee_row(employee), wfh_id)
+    return {"message": "The request was cancelled."}
+
+
+@app.get("/wfh/approvals")
+def wfh_approvals(employee: dict = Depends(get_ready_employee)):
+    """Requests waiting for this person to decide. Only the super admin decides, so everyone else gets an empty list."""
+    return wfh_service.list_approvals(employee)
+
+
+@app.post("/wfh/{wfh_id}/decision")
+def decide_wfh(wfh_id: int, request: LeaveDecisionRequest, employee: dict = Depends(get_ready_employee)):
+    updated_row = wfh_service.decide_wfh(employee, wfh_id, request.decision, request.note)
+    write_log(APP_LOG, f"Work from home request {wfh_id} {request.decision} by {employee['emp_id']}")
+    return {"wfh_id": updated_row["id"], "status": updated_row["status"]}
 
 
 # ------------------------------------------------------------------ payslips (HR uploads, employees ask the chat)

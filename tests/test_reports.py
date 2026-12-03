@@ -127,7 +127,7 @@ def test_build_daily_report_text_groups_people_by_status(database):
     main_service.check_out(HR, LOCAL_IP)
 
     database.leaves.append({"employee_id": 7, "leave_type": "casual", "start_date": "2026-11-12", "end_date": "2026-11-12", "day_type": "full"})
-    database.leaves.append({"employee_id": 2, "leave_type": "wfh", "start_date": "2026-11-12", "end_date": "2026-11-12", "day_type": "full"})
+    database.wfh.append({"employee_id": 2, "start_date": "2026-11-12", "end_date": "2026-11-12", "day_type": "full"})
 
     text = reports_service.build_daily_report_text(date(2026, 11, 12))
     assert "Daily HR Report - Thu, 12 Nov 2026" in text
@@ -172,7 +172,7 @@ def test_build_daily_report_fields_groups_people_by_status(database):
     main_service.check_out(HR, LOCAL_IP)
 
     database.leaves.append({"employee_id": 7, "leave_type": "casual", "start_date": "2026-11-12", "end_date": "2026-11-12", "day_type": "full"})
-    database.leaves.append({"employee_id": 2, "leave_type": "wfh", "start_date": "2026-11-12", "end_date": "2026-11-12", "day_type": "full"})
+    database.wfh.append({"employee_id": 2, "start_date": "2026-11-12", "end_date": "2026-11-12", "day_type": "full"})
 
     fields = reports_service.build_daily_report_fields(date(2026, 11, 12))
     assert fields == [

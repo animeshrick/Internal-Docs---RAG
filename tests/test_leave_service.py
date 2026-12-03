@@ -1,5 +1,5 @@
 """Tests for app/leave_service.py (the leave rules). The database is the in-memory FakeDatabase."""
-from datetime import date, timedelta
+from datetime import date
 
 import pytest
 
@@ -273,55 +273,41 @@ def test_the_pm_role_can_be_given_to_a_login():
     assert "pm" in auth.ALLOWED_ROLES
 
 
-# ------------------------------------------------------------------ WFH: only the super admin may decide it
-def test_wfh_approver_name_is_the_super_admin(database):
-    result = leave_service.apply_on_website(database.employees[3], "wfh", date(2026, 11, 10), None, "full", None, None)
-    assert result["approver_name"] == "the super admin"
-
-
-def test_wfh_needs_no_document(database):
-    details = check(database, leave_type="wfh")           # the default check() helper passes document=None
-    assert details["leave_type"] == "wfh"
-
-
-def test_wfh_has_no_yearly_limit(database):
-    """limit_type is "unlimited": approving well past the old 12-day quota still succeeds (every
-    request still needs the super admin's approval - see test_only_the_superadmin_can_decide_wfh)."""
-    for month_start in (date(2026, 4, 1), date(2026, 5, 4), date(2026, 6, 1)):          # three separate 5-day weeks
-        database.add_leave(3, "wfh", month_start.isoformat(), (month_start + timedelta(days=4)).isoformat(), 5, status="approved")
-    details = check(database, leave_type="wfh", start=date(2026, 11, 10), end=date(2026, 11, 11))          # well past 15 days used already
-    assert details["days"] == 2
-
-
-def test_only_the_superadmin_can_decide_wfh(database):
-    leave = database.add_leave(3, "wfh", "2026-11-10", "2026-11-10", 1, status="pending")             # Ananya, manager is Rahul (2)
+# ------------------------------------------------------------------ every leave is decided only by the super admin
+def test_only_the_superadmin_can_decide_any_leave_type(database):
+    leave = database.add_leave(3, "sick", "2026-11-10", "2026-11-10", 1, status="pending")             # Ananya, manager is Rahul (2)
     with pytest.raises(LeaveError, match="Only the super admin"):
         leave_service.decide_leave(staff(2), leave["id"], "approved")          # the reporting manager: refused
     with pytest.raises(LeaveError, match="Only the super admin"):
-        leave_service.decide_leave(hr(), leave["id"], "approved")              # plain HR: refused, even though HR decides everything else
+        leave_service.decide_leave(hr(), leave["id"], "approved")              # plain HR: refused
     with pytest.raises(LeaveError, match="Only the super admin"):
         leave_service.decide_leave(pm(), leave["id"], "approved")              # the PM: refused
     assert leave_service.decide_leave(superadmin(), leave["id"], "approved")["status"] == "approved"
 
 
-def test_superadmin_cannot_approve_their_own_wfh(database):
-    leave = database.add_leave(9, "wfh", "2026-11-10", "2026-11-10", 1, status="pending")
+def test_superadmin_cannot_approve_their_own_leave(database):
+    leave = database.add_leave(9, "casual", "2026-11-10", "2026-11-10", 1, status="pending")
     with pytest.raises(LeaveError, match="your own leave"):
         leave_service.decide_leave(superadmin(9), leave["id"], "approved")
 
 
 def test_hr_sees_no_pending_leave_of_any_type_only_the_superadmin_does(database):
-    wfh = database.add_leave(3, "wfh", "2026-11-10", "2026-11-10", 1, status="pending")
+    sick = database.add_leave(3, "sick", "2026-11-10", "2026-11-10", 1, status="pending")
     casual = database.add_leave(4, "casual", "2026-11-11", "2026-11-11", 1, status="pending")
     assert leave_service.list_approvals(hr()) == []
     superadmin_ids = [item["id"] for item in leave_service.list_approvals(superadmin())]
-    assert wfh["id"] in superadmin_ids
+    assert sick["id"] in superadmin_ids
     assert casual["id"] in superadmin_ids
 
 
-def test_wfh_is_not_decided_by_a_manager_even_without_approver_override(database):
-    leave = database.add_leave(4, "wfh", "2026-11-10", "2026-11-10", 1, status="pending")              # Karan, manager is Rahul (2)
-    assert leave_service.list_approvals(staff(2)) == []     # Rahul's own team's WFH request does not show up for him
+def test_a_manager_does_not_see_the_pending_leave_of_their_own_team(database):
+    database.add_leave(4, "casual", "2026-11-10", "2026-11-10", 1, status="pending")              # Karan, manager is Rahul (2)
+    assert leave_service.list_approvals(staff(2)) == []
+
+
+def test_work_from_home_is_not_a_leave_type(database):
+    with pytest.raises(LeaveError, match="do not know that leave type"):
+        check(database, leave_type="wfh")
 
 
 # ------------------------------------------------------------------ Sick Leave: a document is needed only above 1 day

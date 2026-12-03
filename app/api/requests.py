@@ -180,6 +180,13 @@ class LeaveDecisionRequest(BaseModel):
     note: str | None = Field(default=None, max_length=500)
 
 
+class WfhApplyRequest(BaseModel):
+    start_date: datetime.date
+    end_date: datetime.date | None = None
+    day_type: Literal["full", "half"] = "full"
+    reason: str | None = Field(default=None, max_length=500)
+
+
 class AttachDocumentRequest(BaseModel):
     document_path: str = Field(min_length=1, max_length=300)
 

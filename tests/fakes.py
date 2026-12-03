@@ -3,6 +3,7 @@ Call FakeDatabase().install(monkeypatch) and every app.hr.leave.store function r
 from datetime import date, datetime, timedelta, timezone
 
 from app.hr.leave import store as leave_store
+from app.hr.wfh import store as wfh_store
 
 
 class FakeDatabase:
@@ -26,12 +27,10 @@ class FakeDatabase:
             "maternity": {"code": "maternity", "name": "Maternity Leave", "days_allowed": 90, "limit_type": "per_request",
                           "count_mode": "calendar_days", "applies_to_gender": "Female", "approver": "hr_only",
                           "can_apply_by_chat": False, "max_days_per_request": None, "require_document_above_days": None},
-            "wfh": {"code": "wfh", "name": "Work From Home", "days_allowed": 12, "limit_type": "unlimited", "count_mode": "working_days",
-                    "applies_to_gender": None, "approver": "superadmin_only", "can_apply_by_chat": True, "max_days_per_request": 5,
-                    "require_document_above_days": None},
         }
         self.holidays = {date(2026, 12, 25)}
         self.leave_requests = []
+        self.wfh_requests = []
         self.actions = []
         self.next_id = 1
 
@@ -40,6 +39,10 @@ class FakeDatabase:
                      "find_overlapping_requests insert_leave_request get_leave_request list_leave_requests list_pending_requests "
                      "update_leave_request get_waiting_action get_action_by_id update_action create_pending_action").split():
             monkeypatch.setattr(leave_store, name, getattr(self, name))
+        for store_name, own_name in (("find_overlapping_requests", "find_overlapping_wfh"), ("insert_request", "insert_wfh_request"),
+                                     ("get_request", "get_wfh_request"), ("list_requests", "list_wfh_requests"),
+                                     ("list_pending_requests", "list_pending_wfh"), ("update_request", "update_wfh_request")):
+            monkeypatch.setattr(wfh_store, store_name, getattr(self, own_name))
         return self
 
     def new_id(self):
@@ -51,6 +54,41 @@ class FakeDatabase:
                "day_type": day_type, "days": days, "reason": None, "status": status, "document_path": document_path,
                "approver_id": None, "decided_at": None, "decision_note": None, "created_at": "2026-11-01T10:00:00+00:00"}
         self.leave_requests.append(row)
+        return row
+
+    def add_wfh(self, employee_id, start, end, days, status="approved", day_type="full"):
+        row = {"id": self.new_id(), "employee_id": employee_id, "start_date": start, "end_date": end, "day_type": day_type, "days": days,
+               "reason": None, "status": status, "approver_id": None, "decided_at": None, "decision_note": None,
+               "created_at": "2026-11-01T10:00:00+00:00"}
+        self.wfh_requests.append(row)
+        return row
+
+    # ---- work from home (hr/wfh/store.py)
+    def find_overlapping_wfh(self, employee_id, start_date, end_date):
+        return [r for r in self.wfh_requests if r["employee_id"] == employee_id and r["status"] in ("pending", "approved")
+                and r["start_date"] <= end_date.isoformat() and r["end_date"] >= start_date.isoformat()]
+
+    def insert_wfh_request(self, fields):
+        row = self.add_wfh(fields["employee_id"], fields["start_date"], fields["end_date"], fields["days"],
+                           status="pending", day_type=fields["day_type"])
+        row.update({key: value for key, value in fields.items() if key in ("reason", "status", "approver_id", "decided_at", "decision_note")})
+        return row
+
+    def get_wfh_request(self, wfh_id):
+        return next((r for r in self.wfh_requests if r["id"] == wfh_id), None)
+
+    def list_wfh_requests(self, employee_id, status=None, limit=20):
+        rows = [r for r in self.wfh_requests if r["employee_id"] == employee_id and (status is None or r["status"] == status)]
+        return sorted(rows, key=lambda r: r["start_date"], reverse=True)[:limit]
+
+    def list_pending_wfh(self):
+        return [r for r in self.wfh_requests if r["status"] == "pending"]
+
+    def update_wfh_request(self, wfh_id, fields, expected_status):
+        row = self.get_wfh_request(wfh_id)
+        if row is None or row["status"] != expected_status:
+            return None
+        row.update(fields)
         return row
 
     # ---- employees

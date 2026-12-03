@@ -8,6 +8,7 @@ from app.rag.answer import assistant as assistant
 from app.hr.attendance import service as attendance_service
 from app.hr.leave import service as leave_service
 from app.hr.superadmin import service as superadmin_service
+from app.hr.wfh import service as wfh_service
 from fakes import FakeDatabase
 
 TODAY = date(2026, 11, 7)
@@ -67,9 +68,9 @@ def test_the_balance_mixes_my_numbers_with_the_policy(chat):
     reply = chat("how many casual leaves do I have left?", tool_message("get_leave_balance"))
     data_sent_to_the_model = chat.state["claude_messages"][-1]
     assert "Casual Leave: 8 days per year, used 4, waiting for approval 1, remaining 3." in data_sent_to_the_model
-    # WFH and maternity are per_year/per_request but excluded from the TOTAL: 8+12=20 allowed, 3+12=15 remaining.
+    # Maternity is per_request, so it is not in the TOTAL: 8+12=20 allowed, 3+12=15 remaining.
     assert ("TOTAL leave days left: 15 of 20 (Casual Leave + Sick Leave). "
-            "Maternity leave and Work From Home are never part of this total.") in data_sent_to_the_model
+            "Maternity leave is never part of this total. Work from home is not leave and has no balance.") in data_sent_to_the_model
     assert "Maternity Leave (separate, not part of the total): up to 90 days for female employees" in data_sent_to_the_model
     assert "110" not in data_sent_to_the_model
     assert "Casual leave is 8 days per year." in data_sent_to_the_model                 # the policy text is there too
@@ -228,7 +229,7 @@ def test_pending_approvals_lists_everyone_waiting(chat):
 
 def test_pending_approvals_is_empty_when_nothing_waits(chat):
     reply = chat("what is waiting for approval?", tool_message("list_pending_approvals"), employee=SUPERADMIN)
-    assert reply["answer"] == "No leave requests are waiting for a decision."
+    assert reply["answer"] == "No leave or work from home requests are waiting for a decision."
 
 
 def test_pending_approvals_is_refused_to_a_regular_employee(chat):
@@ -442,3 +443,99 @@ def test_the_router_is_told_about_the_holiday_tool():
     assert "get_holidays" in names
     assert "get_holidays" in assistant.ROUTER_SYSTEM_PROMPT
     assert "never use search_policy" in assistant.ROUTER_SYSTEM_PROMPT
+
+
+# ------------------------------------------------------------------ work from home in the chat (not leave)
+def test_apply_wfh_asks_for_a_yes_and_saves_a_pending_wfh_request_not_a_leave(chat):
+    reply = chat("work from home on 10 Nov", tool_message("apply_wfh", start_date="2026-11-10", end_date="2026-11-10", day_type="full", reason="plumber"))
+    assert "Work From Home on Tue, 10 Nov 2026" in reply["answer"] and "Reply yes to confirm" in reply["answer"]
+    assert reply["pending_action"]["action_type"] == wfh_service.APPLY_WFH_ACTION
+    assert chat.database.wfh_requests == []                                       # nothing is saved before "yes"
+    reply = chat("yes")
+    assert "sent to the super admin for approval" in reply["answer"]
+    assert [(row["status"], row["reason"]) for row in chat.database.wfh_requests] == [("pending", "plumber")]
+    assert chat.database.leave_requests == []
+
+
+def test_apply_wfh_without_a_date_shows_an_example(chat):
+    reply = chat("can I work from home", tool_message("apply_wfh", start_date=""))
+    assert "for example: Work from home on" in reply["answer"]
+    assert chat.database.actions == []
+
+
+def test_apply_wfh_with_a_broken_rule_is_a_normal_answer(chat):
+    reply = chat("work from home on Saturday", tool_message("apply_wfh", start_date="2026-11-14"))
+    assert "weekend or a company holiday" in reply["answer"]
+    assert chat.database.actions == []
+
+
+def test_the_super_admin_has_no_wfh_of_its_own_in_the_chat(chat):
+    reply = chat("work from home on 10 Nov", tool_message("apply_wfh", start_date="2026-11-10"), employee=SUPERADMIN)
+    assert "no work from home of its own" in reply["answer"]
+
+
+def test_my_wfh_requests_are_listed_as_plain_text(chat):
+    chat.database.add_wfh(3, "2026-11-10", "2026-11-10", 1, status="pending")
+    chat.database.add_wfh(3, "2026-11-02", "2026-11-02", 1, status="approved")
+    reply = chat("my wfh requests", tool_message("list_my_wfh", status="any"))
+    assert reply["answer"].startswith("Work from home requests (newest first):")
+    assert "status: pending" in reply["answer"] and "status: approved" in reply["answer"]
+    assert "No pending" not in reply["answer"]
+    reply = chat("my approved wfh", tool_message("list_my_wfh", status="rejected"))
+    assert reply["answer"] == "No rejected work from home requests found."
+
+
+def test_pending_approvals_lists_wfh_next_to_leave_with_its_own_number(chat):
+    chat.database.add_leave(3, "casual", "2026-11-20", "2026-11-20", 1, status="pending")
+    wfh = chat.database.add_wfh(4, "2026-11-23", "2026-11-23", 1, status="pending")
+    reply = chat("what is waiting for approval?", tool_message("list_pending_approvals"), employee=SUPERADMIN)
+    assert "Ananya Das" in reply["answer"] and f"WFH #{wfh['id']} Karan Mehta" in reply["answer"]
+    assert "Approve WFH #5" in reply["answer"]
+
+
+def test_only_wfh_waiting_is_listed_too(chat):
+    chat.database.add_wfh(4, "2026-11-23", "2026-11-23", 1, status="pending")
+    reply = chat("what is waiting for approval?", tool_message("list_pending_approvals"), employee=SUPERADMIN)
+    assert "WFH #" in reply["answer"] and "No leave or work from home" not in reply["answer"]
+
+
+def test_decide_wfh_approves_after_yes_and_never_touches_leave_with_the_same_number(chat):
+    wfh = chat.database.add_wfh(4, "2026-11-23", "2026-11-23", 1, status="pending")
+    leave = chat.database.add_leave(3, "casual", "2026-11-20", "2026-11-20", 1, status="pending")
+    reply = chat(f"approve WFH #{wfh['id']}", tool_message("decide_wfh", wfh_id=wfh["id"], decision="approved", note=""), employee=SUPERADMIN)
+    assert "Approve work from home request" in reply["answer"] and "Reply yes to confirm" in reply["answer"]
+    assert wfh["status"] == "pending"
+    reply = chat("yes", employee=SUPERADMIN)
+    assert "Work from home request" in reply["answer"] and "was approved" in reply["answer"]
+    assert wfh["status"] == "approved" and leave["status"] == "pending"
+
+
+def test_decide_wfh_rejecting_needs_a_reason_and_a_regular_employee_is_refused(chat):
+    wfh = chat.database.add_wfh(4, "2026-11-23", "2026-11-23", 1, status="pending")
+    reply = chat("reject WFH 1", tool_message("decide_wfh", wfh_id=wfh["id"], decision="rejected", note=""), employee=SUPERADMIN)
+    assert "tell me the reason" in reply["answer"] and chat.database.actions == []
+    reply = chat("approve WFH", tool_message("decide_wfh", wfh_id=wfh["id"], decision="approved", note=""))
+    assert "Only the super admin" in reply["answer"] and wfh["status"] == "pending"
+
+
+def test_apply_wfh_for_person_previews_then_saves(chat, monkeypatch):
+    person = {"id": 4, "emp_id": "EMP004", "full_name": "Karan Mehta", "role": "employee"}
+    monkeypatch.setattr(superadmin_service, "find_person", lambda text: person if text == "EMP004" else None)
+    calls = []
+    monkeypatch.setattr(superadmin_service, "apply_wfh",
+                        lambda *args: calls.append(args) or {"message": "Work From Home for Karan Mehta (1 days) was saved and approved."})
+    reply = chat("work from home for EMP004 on 10 Nov 2026",
+                 tool_message("apply_wfh_for_person", person="EMP004", start_date="2026-11-10", end_date="2026-11-10", day_type="full", reason=""),
+                 employee=SUPERADMIN)
+    assert "Apply and approve Work From Home on Tue, 10 Nov 2026" in reply["answer"] and "Reply yes to confirm" in reply["answer"]
+    assert calls == []
+    reply = chat("yes", employee=SUPERADMIN)
+    assert "was saved and approved" in reply["answer"] and len(calls) == 1
+
+
+def test_apply_wfh_for_person_is_refused_to_a_regular_employee_and_needs_a_known_person(chat, monkeypatch):
+    reply = chat("work for EMP004 on 10 Nov", tool_message("apply_wfh_for_person", person="EMP004", start_date="2026-11-10"))
+    assert "Only the super admin" in reply["answer"]
+    monkeypatch.setattr(superadmin_service, "find_person", lambda text: None)
+    reply = chat("work for EMP999 on 10 Nov", tool_message("apply_wfh_for_person", person="EMP999", start_date="2026-11-10"), employee=SUPERADMIN)
+    assert "could not find an active employee" in reply["answer"]

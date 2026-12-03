@@ -11,6 +11,8 @@ llm.py answers policy questions from the documents. This file sits in front of i
          apply_leave        -> checks the rules, then asks "reply yes to confirm" (nothing is saved yet)
          cancel_leave       -> same, asks for confirmation first
          get_holidays       -> the next / upcoming / all company holidays, read from the holiday calendar (no AI wording)
+         apply_wfh          -> like apply_leave for work from home (its own requests, hr/wfh/service.py; not leave)
+         list_my_wfh        -> the employee's work from home requests (plain text, no AI wording)
     3. The AI only PICKS the tool and reads the dates. The rules, the checks and the saving are normal code
        (hr/leave/service.py), and every tool works only on the logged-in employee's own data.
 """
@@ -26,6 +28,9 @@ from app.hr.people import service as people_service
 from app.hr.people import store as people_store
 from app.hr.superadmin import service as superadmin_service
 from app.hr.leave.service import LeaveError
+from app.hr.wfh import service as wfh_service
+from app.hr.wfh import store as wfh_store
+from app.hr.wfh.service import WfhError
 from app.core import claude as claude_client
 from app.rag.answer.llm import ANSWER_MAX_TOKENS, ANSWER_MODEL_NAME, ANSWER_SYSTEM_PROMPT, CITATION_PATTERN, NUMBER_OF_CHUNKS_FOR_ANSWER, answer_question, build_context, call_claude, clean_answer_text, find_cited_sources
 from app.rag.answer.retriever import search_chunks
@@ -37,17 +42,18 @@ CONFIRM_WORDS = {"yes", "y", "yes confirm", "confirm", "yep", "yeah", "yes pleas
 CANCEL_WORDS = {"no", "n", "cancel", "nope", "no cancel", "no thanks"}
 
 # Pending-action types the super admin's own chat tools create. apply_leave and cancel_leave (above the
-# employee's own) are handled by leave_service.run_confirmed_action; these four are handled right here
+# employee's own) are handled by leave_service.run_confirmed_action (apply_wfh by wfh_service.run_confirmed_action); these are handled right here
 # (see run_confirmed_action_in_chat), because they reach into attendance and superadmin, which leave_service
 # cannot import without a circular import (attendance/service.py already imports leave/service.py).
 DECIDE_LEAVE_ACTION = "decide_leave"
 SUPERADMIN_APPLY_LEAVE_ACTION = "superadmin_apply_leave"
 SUPERADMIN_SET_ATTENDANCE_ACTION = "superadmin_set_attendance"
+DECIDE_WFH_ACTION = "decide_wfh"
+SUPERADMIN_APPLY_WFH_ACTION = "superadmin_apply_wfh"
 
 DOCUMENT_PROMPT = "Please upload related document(Optional)."
 APPLY_EXAMPLE = "Please tell me the leave type and the date in one message, for example: Apply casual leave for 10 Nov 2026, full day."
-# Per-year leave types that are not folded into the "TOTAL leave days left" line (see build_balance_text).
-LEAVE_TYPES_EXCLUDED_FROM_TOTAL = ("wfh",)
+WFH_APPLY_EXAMPLE = "Please tell me the date, for example: Work from home on 10 Nov 2026, full day."
 
 ROUTER_TOOLS = [
     {
@@ -100,6 +106,21 @@ ROUTER_TOOLS = [
             "reason": {"type": "string", "description": "Only if the employee stated one. Otherwise an empty string."}},
             "required": ["leave_type", "start_date"]}},
     {
+        "name": "apply_wfh",
+        "description": "The employee asks to work from home on certain dates. Work from home is not leave.",
+        "input_schema": {"type": "object", "properties": {
+            "start_date": {"type": "string", "description": "YYYY-MM-DD. Empty string if the employee gave no date."},
+            "end_date": {"type": "string", "description": "YYYY-MM-DD. Same as start_date for a single day."},
+            "day_type": {"type": "string", "enum": ["full", "half"]},
+            "reason": {"type": "string", "description": "Only if the employee stated one. Otherwise an empty string."}},
+            "required": ["start_date"]}},
+    {
+        "name": "list_my_wfh",
+        "description": "The employee asks about their own work from home requests (pending, approved, history).",
+        "input_schema": {"type": "object", "properties": {
+            "status": {"type": "string", "enum": ["pending", "approved", "rejected", "cancelled", "any"]}},
+            "required": []}},
+    {
         "name": "get_salary",
         "description": "A salary or salary breakdown question: the employee's own, or (HR only) another person's.",
         "input_schema": {"type": "object", "properties": {
@@ -119,7 +140,7 @@ ROUTER_TOOLS = [
             "required": []}},
     {
         "name": "list_pending_approvals",
-        "description": "Super admin only: which leave requests are still waiting for a decision (approve or reject).",
+        "description": "Super admin only: which leave and work from home requests are still waiting for a decision (approve or reject).",
         "input_schema": {"type": "object", "properties": {}, "required": []}},
     {
         "name": "decide_leave",
@@ -134,12 +155,30 @@ ROUTER_TOOLS = [
         "description": "Super admin only: apply AND approve leave for another employee, on any date including the past.",
         "input_schema": {"type": "object", "properties": {
             "person": {"type": "string", "description": "The employee ID or name to apply leave for."},
-            "leave_type": {"type": "string", "description": "casual, sick, maternity or wfh."},
+            "leave_type": {"type": "string", "description": "casual, sick or maternity."},
             "start_date": {"type": "string", "description": "YYYY-MM-DD."},
             "end_date": {"type": "string", "description": "YYYY-MM-DD. Same as start_date for a single day."},
             "day_type": {"type": "string", "enum": ["full", "half"]},
             "reason": {"type": "string", "description": "Only if stated. Otherwise an empty string."}},
             "required": ["person", "leave_type", "start_date"]}},
+    {
+        "name": "decide_wfh",
+        "description": "Super admin only: approve or reject one work from home request by its number.",
+        "input_schema": {"type": "object", "properties": {
+            "wfh_id": {"type": "integer", "description": "The request number, for example 5 from 'WFH #5'."},
+            "decision": {"type": "string", "enum": ["approved", "rejected"]},
+            "note": {"type": "string", "description": "The reason, required when rejecting. Empty string when approving."}},
+            "required": ["wfh_id", "decision"]}},
+    {
+        "name": "apply_wfh_for_person",
+        "description": "Super admin only: apply AND approve work from home for another employee, on any date including the past.",
+        "input_schema": {"type": "object", "properties": {
+            "person": {"type": "string", "description": "The employee ID or name to apply work from home for."},
+            "start_date": {"type": "string", "description": "YYYY-MM-DD."},
+            "end_date": {"type": "string", "description": "YYYY-MM-DD. Same as start_date for a single day."},
+            "day_type": {"type": "string", "enum": ["full", "half"]},
+            "reason": {"type": "string", "description": "Only if stated. Otherwise an empty string."}},
+            "required": ["person", "start_date"]}},
     {
         "name": "set_attendance_for_person",
         "description": "Super admin only: set the check-in time, the check-out time, or both, for another employee on one day.",
@@ -161,18 +200,23 @@ Choose exactly one tool for each message:
 - get_holidays: questions about the company holidays or the holiday calendar (the next holiday, which days are holidays, holidays in a month). The dates are never in the policy documents, so never use search_policy for them. A question about holiday RULES or pay (for example "do I get paid on a holiday?") is still search_policy.
 - apply_leave: the employee asks to take leave on given dates.
 - cancel_leave: the employee asks to cancel one of their leave requests.
+- apply_wfh: the employee asks to work from home on given dates. Work from home is NOT leave: never use apply_leave for it.
+- list_my_wfh: the employee asks about their own work from home requests (pending, approved, history).
 - get_salary: any question about a salary, pay or salary breakdown. For the employee's own pay, person is an empty string. If they ask about somebody else, put that person in person (an employee ID, a name, or CEO).
 - get_payslip: the employee asks for their payslip or a payslip link.
-- list_pending_approvals, decide_leave, apply_leave_for_person, set_attendance_for_person: super admin only (the system refuses anyone else). Use these whenever the message is about someone ELSE's leave decision, someone else's leave being applied on their behalf, or someone else's attendance being set - never for the employee's own leave or attendance.
-  - "what leave requests are waiting", "show pending approvals" -> list_pending_approvals.
+- list_pending_approvals, decide_leave, decide_wfh, apply_leave_for_person, apply_wfh_for_person, set_attendance_for_person: super admin only (the system refuses anyone else). Use these whenever the message is about someone ELSE's leave decision, someone else's leave or work from home being applied on their behalf, or someone else's attendance being set - never for the employee's own leave or attendance.
+  - "what requests are waiting", "show pending approvals" -> list_pending_approvals (leave and work from home together).
   - "approve #12", "reject request 7 because ..." -> decide_leave (decision is approved or rejected; note is the reason, required for a rejection).
-  - "apply casual leave for EMP-1004 on 10 Nov", "approve WFH for Priya for tomorrow" -> apply_leave_for_person.
+  - "approve WFH #5", "reject WFH request 5 because ..." -> decide_wfh (the number after WFH is the work from home request number).
+  - "apply casual leave for EMP-1004 on 10 Nov" -> apply_leave_for_person.
+  - "give Priya work from home tomorrow", "WFH for EMP-1004 on 10 Nov" -> apply_wfh_for_person.
   - "mark EMP-1004 present today, check-in 9:15", "set Priya's check-out to 18:30 on 10 Nov" -> set_attendance_for_person.
 Rules:
 - Never answer a policy question yourself. Call search_policy.
 - Earlier messages are shown only so you can understand follow-ups (for example "and for sick leave?"). Never repeat numbers from an earlier answer: call a tool again for current data.
 - When the employee asks about another person (for example "how many leaves does EMP-1004 have"), put that person's ID or name in person. Do not refuse yourself: the system decides who may see what.
 - Write dates as YYYY-MM-DD. If the year is missing, use the nearest date that is not more than 7 days in the past.
+- For apply_wfh: if they gave no date, start_date is an empty string.
 - For apply_leave: if the employee did not say the leave type, leave_type is an empty string. Do not guess it. If they gave no date, start_date is an empty string.
 - Checking in, checking out and asking for an attendance correction are done on the Attendance page of the website, not in the chat (set_attendance_for_person is the one exception: the super admin setting THIS for ANOTHER person). For such a request about the employee's own attendance call no tool and say so in one short sentence.
 - If the message is only a greeting or a thank you, reply with one short friendly sentence and call no tool.
@@ -272,25 +316,19 @@ def build_balance_text(employee_row, owner_label=None):
     if owner_label:
         lines.append(f"These records belong to {owner_label}, not to the person asking (the person asking is HR).")
     balances = leave_store.get_leave_balances(employee_row["id"], today)
-    all_per_year = [balance for balance in balances if balance["limit_type"] == "per_year"]
-    # WFH is a per_year type too, but it is not really "leave" (the employee still works, from home),
-    # so it is shown on its own and never folded into the TOTAL, the same way maternity never is.
-    yearly_balances = [balance for balance in all_per_year if balance["type_code"] not in LEAVE_TYPES_EXCLUDED_FROM_TOTAL]
+    yearly_balances = [balance for balance in balances if balance["limit_type"] == "per_year"]
     total_left = sum(float(balance["remaining_days"]) for balance in yearly_balances)
     total_allowed = sum(float(balance["days_allowed"]) for balance in yearly_balances)
     names = " + ".join(balance["type_name"] for balance in yearly_balances)
     lines.append(f"TOTAL leave days left: {total_left:g} of {total_allowed:g} ({names}). "
-                 "Maternity leave and Work From Home are never part of this total.")
-    for balance in all_per_year:
+                 "Maternity leave is never part of this total. Work from home is not leave and has no balance.")
+    for balance in yearly_balances:
         lines.append(f"{balance['type_name']}: {float(balance['days_allowed']):g} days per year, used {float(balance['used_days']):g}, "
                      f"waiting for approval {float(balance['pending_days']):g}, remaining {float(balance['remaining_days']):g}.")
     for balance in balances:
         if balance["limit_type"] == "per_request":
             lines.append(f"{balance['type_name']} (separate, not part of the total): up to {float(balance['days_allowed']):g} days "
                          "for female employees, applied on the website with a document.")
-        elif balance["limit_type"] == "unlimited":
-            lines.append(f"{balance['type_name']} (separate, not part of the total): no yearly limit, "
-                         "approved only by the super admin.")
     return "\n".join(lines)
 
 
@@ -327,6 +365,30 @@ def handle_apply_leave(employee_row, question, arguments):
     return build_reply(question, answer_text, pending_action=build_pending_action_info(action))
 
 
+def handle_apply_wfh(employee_row, question, arguments):
+    start_text = (arguments.get("start_date") or "").strip()
+    if not start_text:
+        return build_reply(question, WFH_APPLY_EXAMPLE)
+    start_date = leave_service.parse_date(start_text, "start date")
+    end_date = leave_service.parse_date(arguments.get("end_date") or start_text, "end date")
+    day_type = arguments.get("day_type") or "full"
+    details = wfh_service.check_new_wfh(employee_row, start_date, end_date, day_type)       # a preview: run_confirmed_action checks again on "yes"
+    reason = (arguments.get("reason") or "").strip() or None
+    summary = wfh_service.describe_wfh(start_date, end_date, day_type, details["days"])
+    action = leave_store.create_pending_action(employee_row["id"], wfh_service.APPLY_WFH_ACTION, dict(details, reason=reason), summary)
+    return build_reply(question, f"{summary}.\nReply yes to confirm, or no to cancel.", pending_action=build_pending_action_info(action))
+
+
+def handle_list_my_wfh(employee_row, question, arguments):
+    status = arguments.get("status")
+    status = None if status in (None, "", "any") else status
+    rows = wfh_service.list_my_requests(employee_row["id"], status)
+    if not rows:
+        return build_reply(question, f"No {'' if status is None else status + ' '}work from home requests found.")
+    return build_reply(question, "Work from home requests (newest first):\n" + "\n".join(
+        f"#{row['id']} {row['description']} - status: {row['status']}" for row in rows))
+
+
 def handle_cancel_leave(employee_row, question, arguments):
     leave_id = arguments.get("leave_id")
     if not leave_id and arguments.get("start_date"):
@@ -354,12 +416,16 @@ def require_superadmin_for_chat(employee):
 def handle_list_pending_approvals(employee, question):
     require_superadmin_for_chat(employee)
     approvals = leave_service.list_approvals(employee)
-    if not approvals:
-        return build_reply(question, "No leave requests are waiting for a decision.")
+    wfh_approvals = wfh_service.list_approvals(employee)
+    if not approvals and not wfh_approvals:
+        return build_reply(question, "No leave or work from home requests are waiting for a decision.")
     lines = [f"#{approval['id']} {approval['full_name']} ({approval['emp_id']}) - {approval['description']}"
              + (" (has a document)" if approval["has_document"] else "") for approval in approvals]
-    return build_reply(question, "Waiting for a decision:\n" + "\n".join(lines) +
-                       "\n\nReply, for example: Approve #12, or Reject #12 because <reason>.")
+    lines += [f"WFH #{approval['id']} {approval['full_name']} ({approval['emp_id']}) - {approval['description']}" for approval in wfh_approvals]
+    hint = "Reply, for example: Approve #12, or Reject #12 because <reason>."
+    if wfh_approvals:
+        hint += " For work from home use its own number: Approve WFH #5."
+    return build_reply(question, "Waiting for a decision:\n" + "\n".join(lines) + "\n\n" + hint)
 
 
 def handle_decide_leave(employee, question, arguments):
@@ -380,6 +446,51 @@ def handle_decide_leave(employee, question, arguments):
               f"{requester.get('full_name', '?')} - {leave_service.describe_leave_row(leave_row, leave_types)}")
     action = leave_store.create_pending_action(
         employee["employee_id"], DECIDE_LEAVE_ACTION, {"leave_id": int(leave_id), "decision": decision, "note": note}, summary)
+    return build_reply(question, f"{summary}.\nReply yes to confirm, or no to cancel.", pending_action=build_pending_action_info(action))
+
+
+def handle_decide_wfh(employee, question, arguments):
+    require_superadmin_for_chat(employee)
+    wfh_id = arguments.get("wfh_id")
+    decision = arguments.get("decision")
+    if not wfh_id or decision not in ("approved", "rejected"):
+        return build_reply(question, "Please tell me the work from home request number and whether to approve or reject it, for example: Approve WFH #5.")
+    note = (arguments.get("note") or "").strip() or None
+    if decision == "rejected" and not note:
+        return build_reply(question, "Please tell me the reason, for example: Reject WFH #5 because the team needs cover that day.")
+    wfh_row = wfh_store.get_request(int(wfh_id))
+    if wfh_row is None:
+        return build_reply(question, "I could not find that work from home request.")
+    requester = leave_store.get_employee_row(wfh_row["employee_id"]) or {}
+    summary = (f"{'Approve' if decision == 'approved' else 'Reject'} work from home request #{wfh_id} - "
+               f"{requester.get('full_name', '?')} - {wfh_service.describe_wfh_row(wfh_row)}")
+    action = leave_store.create_pending_action(
+        employee["employee_id"], DECIDE_WFH_ACTION, {"wfh_id": int(wfh_id), "decision": decision, "note": note}, summary)
+    return build_reply(question, f"{summary}.\nReply yes to confirm, or no to cancel.", pending_action=build_pending_action_info(action))
+
+
+def handle_apply_wfh_for_person(employee, question, arguments):
+    require_superadmin_for_chat(employee)
+    person_text = (arguments.get("person") or "").strip()
+    start_text = (arguments.get("start_date") or "").strip()
+    if not person_text or not start_text:
+        return build_reply(question, "Please tell me who and the date, for example: Work from home for EMP-1004 on 10 Nov 2026.")
+    person = superadmin_service.find_person(person_text)
+    if person is None:
+        return build_reply(question, "I could not find an active employee with that ID or name.")
+    start_date = leave_service.parse_date(start_text, "start date")
+    end_date = leave_service.parse_date(arguments.get("end_date") or start_text, "end date")
+    day_type = arguments.get("day_type") or "full"
+    reason = (arguments.get("reason") or "").strip() or None
+    # A preview with the same rules as the real save (superadmin_service.apply_wfh also checks weekend/holiday again on "yes").
+    wfh_service.refuse_superadmin(person)
+    employee_row = leave_store.get_employee_row(person["id"])
+    details = wfh_service.check_new_wfh(employee_row, start_date, end_date, day_type, skip_backdate_limit=True, person_label=person["full_name"])
+    summary = (f"Apply and approve {wfh_service.describe_wfh(start_date, end_date, day_type, details['days'])} "
+               f"for {person['full_name']} ({person['emp_id']})")
+    action = leave_store.create_pending_action(
+        employee["employee_id"], SUPERADMIN_APPLY_WFH_ACTION,
+        {"emp_id": person["emp_id"], "start_date": details["start_date"], "end_date": details["end_date"], "day_type": day_type, "reason": reason}, summary)
     return build_reply(question, f"{summary}.\nReply yes to confirm, or no to cancel.", pending_action=build_pending_action_info(action))
 
 
@@ -453,6 +564,15 @@ def run_confirmed_action_in_chat(employee, employee_row, action):
         updated_row = leave_service.decide_leave(employee, payload["leave_id"], payload["decision"], payload.get("note"))
         leave_types = leave_store.get_leave_types()
         return f"Done. Request #{updated_row['id']} ({leave_service.describe_leave_row(updated_row, leave_types)}) was {payload['decision']}."
+    if action_type == DECIDE_WFH_ACTION:
+        updated_row = wfh_service.decide_wfh(employee, payload["wfh_id"], payload["decision"], payload.get("note"))
+        return f"Done. Work from home request #{updated_row['id']} ({wfh_service.describe_wfh_row(updated_row)}) was {payload['decision']}."
+    if action_type == SUPERADMIN_APPLY_WFH_ACTION:
+        result = superadmin_service.apply_wfh(employee, payload["emp_id"], date.fromisoformat(payload["start_date"]),
+                                              date.fromisoformat(payload["end_date"]), payload["day_type"], payload.get("reason"))
+        return result["message"]
+    if action_type == wfh_service.APPLY_WFH_ACTION:
+        return wfh_service.run_confirmed_action(employee_row, action)
     if action_type == SUPERADMIN_APPLY_LEAVE_ACTION:
         result = superadmin_service.apply_leave(employee, payload["emp_id"], payload["leave_type"], date.fromisoformat(payload["start_date"]),
                                                 date.fromisoformat(payload["end_date"]), payload["day_type"], payload.get("reason"))
@@ -536,6 +656,12 @@ def answer_chat_message(employee, question, history=None):
             return handle_apply_leave(employee_row, clean_question, arguments)
         if tool_name == "cancel_leave":
             return handle_cancel_leave(employee_row, clean_question, arguments)
+        if tool_name == "apply_wfh":
+            wfh_service.refuse_superadmin(employee)
+            return handle_apply_wfh(employee_row, clean_question, arguments)
+        if tool_name == "list_my_wfh":
+            wfh_service.refuse_superadmin(employee)
+            return handle_list_my_wfh(employee_row, clean_question, arguments)
         if tool_name == "get_salary":
             return build_reply(clean_question, payroll_service.answer_salary_question(employee, arguments.get("person")))
         if tool_name == "get_payslip":
@@ -544,12 +670,16 @@ def answer_chat_message(employee, question, history=None):
             return handle_list_pending_approvals(employee, clean_question)
         if tool_name == "decide_leave":
             return handle_decide_leave(employee, clean_question, arguments)
+        if tool_name == "decide_wfh":
+            return handle_decide_wfh(employee, clean_question, arguments)
         if tool_name == "apply_leave_for_person":
             return handle_apply_leave_for_person(employee, clean_question, arguments)
+        if tool_name == "apply_wfh_for_person":
+            return handle_apply_wfh_for_person(employee, clean_question, arguments)
         if tool_name == "set_attendance_for_person":
             return handle_set_attendance_for_person(employee, clean_question, arguments)
         policy_question = (arguments.get("standalone_question") or "").strip() or clean_question       # a follow-up becomes a full question
         return dict(answer_question(policy_question), question=clean_question, pending_action=None)     # search_policy or an unknown tool
-    except (LeaveError, payroll_service.PayrollError, people_service.PeopleError, attendance_service.AttendanceError) as error:
+    except (LeaveError, WfhError, payroll_service.PayrollError, people_service.PeopleError, attendance_service.AttendanceError) as error:
         # A broken rule is a normal answer ("You have only 3 days left"), not a server error.
         return build_reply(clean_question, error.message)

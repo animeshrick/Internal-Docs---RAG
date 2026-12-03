@@ -12,9 +12,8 @@ Rules (agreed with HR):
     - Maternity (Female only) is applied on the website with a document.
     - Sick Leave for more than 2 days needs a supporting document too (require_document_above_days in leave_types);
       2 days or less can still be applied in the chat with no document, as before.
-    - Work From Home (wfh) has no yearly quota and no per-request day limit (limit_type "unlimited" -
-      see 17_wfh_unlimited.sql).
-    - EVERY leave - casual, sick, maternity and WFH alike - is decided only by the super admin. HR has
+    - Work From Home is not leave: it has its own requests and endpoints (hr/wfh/service.py) and no balance.
+    - EVERY leave - casual, sick and maternity alike - is decided only by the super admin. HR has
       no special approving power here: HR's own leave goes through the same queue as anyone else's, and
       HR cannot decide anyone else's leave either. Nobody approves their own leave. See can_decide().
 """
@@ -158,8 +157,6 @@ def check_new_leave(employee_row, leave_type_code, start_date, end_date, day_typ
     elif leave_type["limit_type"] == "per_request":
         if days > float(leave_type["days_allowed"]):
             raise LeaveError(f"{leave_type['name']} allows at most {float(leave_type['days_allowed']):g} days per request.")
-    # "unlimited" (Work From Home): no yearly quota and no per-request day cap here - only
-    # max_days_per_request (checked earlier) limits a single request's length.
 
     return {
         "leave_type": leave_type["code"],

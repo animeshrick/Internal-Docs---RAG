@@ -20,6 +20,8 @@ from app.hr.leave import service as leave_service
 from app.hr.leave import store as leave_store
 from app.hr.leave.service import LeaveError
 from app.hr.superadmin import store as superadmin_store
+from app.hr.wfh import service as wfh_service
+from app.hr.wfh.service import WfhError
 from app.core.logs import ERROR_LOG, write_log
 
 SUPERADMIN_NOTE = "Applied by super admin"
@@ -111,6 +113,30 @@ def apply_leave(admin, emp_id_text, leave_type_code, start_date, end_date, day_t
         "end_date": str(details["end_date"]), "days": details["days"], "reason": reason,
     })
     return {"leave_id": saved_row["id"], "message": f"{details['leave_type_name']} for {person['full_name']} "
+            f"({leave_service.format_days(details['days'])} days) was saved and approved."}
+
+
+def apply_wfh(admin, emp_id_text, start_date, end_date, day_type, reason):
+    """Apply and approve work from home for one person (chat only). Past dates are allowed, like apply_leave."""
+    require_superadmin(admin)
+    person = find_person(emp_id_text)
+    if person is None:
+        raise WfhError("I could not find an active employee with that ID.", 404)
+    wfh_service.refuse_superadmin(person)
+    employee_row = leave_store.get_employee_row(person["id"])
+    end_date = end_date or start_date
+    check_working_day(start_date, WfhError)
+    check_working_day(end_date, WfhError)
+    details = wfh_service.check_new_wfh(employee_row, start_date, end_date, day_type, skip_backdate_limit=True, person_label=person["full_name"])
+    saved = wfh_service.save_wfh_request(employee_row, details, reason, extra_fields={
+        "status": "approved", "approver_id": admin["employee_id"], "decided_at": leave_service.get_now().isoformat(),
+        "decision_note": SUPERADMIN_NOTE})
+    saved_row = saved["wfh"]
+    record_audit_entry(admin, person, "wfh_applied", {
+        "wfh_id": saved_row["id"], "start_date": str(details["start_date"]), "end_date": str(details["end_date"]),
+        "day_type": details["day_type"], "days": details["days"], "reason": reason,
+    })
+    return {"wfh_id": saved_row["id"], "message": f"Work From Home for {person['full_name']} "
             f"({leave_service.format_days(details['days'])} days) was saved and approved."}
 
 
@@ -242,7 +268,6 @@ def remove_holiday(admin, holiday_date):
 # ------------------------------------------------------------------ the employee report
 # One line per employee for a period: attendance, leave taken, late check-ins and early leaves.
 MAXIMUM_REPORT_DAYS = 366        # the longest period one report may cover
-WFH_LEAVE_TYPE = "wfh"           # work from home is saved like a leave, but it is not leave taken
 
 
 def parse_report_period(start_date, end_date):
@@ -297,6 +322,19 @@ def count_leave_days_inside(leave_row, first_day, last_day, holidays, leave_type
     return float(days_inside)
 
 
+def count_wfh_days_inside(wfh_row, first_day, last_day, holidays):
+    """How many days of one approved work from home fall inside the period. Fully inside: what it cost when it was
+    applied (a half day stays 0.5). Cut at an edge: the working days (no weekend, no holiday) that are inside."""
+    wfh_start = date.fromisoformat(wfh_row["start_date"])
+    wfh_end = date.fromisoformat(wfh_row["end_date"])
+    inside_start, inside_end = max(wfh_start, first_day), min(wfh_end, last_day)
+    if inside_start > inside_end:
+        return 0.0
+    if (inside_start, inside_end) == (wfh_start, wfh_end):
+        return float(wfh_row["days"])
+    return float(count_working_days(inside_start, inside_end, holidays))
+
+
 def is_late_check_in(day_entry, settings):
     """Checked in after the late time (10:15). It is worked out from the real check-in time, so the report
     always follows the current setting, also for days saved while the late time was still 10:45."""
@@ -311,19 +349,19 @@ def is_early_leave(day_entry, settings):
     return check_out_moment.date().isoformat() == day_entry["date"] and check_out_moment.time() < settings["office_end"]
 
 
-def build_report_row(person, day_entries, approved_leaves, holidays, leave_types, first_day, last_day, settings):
-    """The report line of one employee. day_entries has one entry per calendar day of the period."""
+def build_report_row(person, day_entries, approved_leaves, approved_wfh, holidays, leave_types, first_day, last_day, settings):
+    """The report line of one employee. day_entries has one entry per calendar day of the period.
+    Work from home (approved_wfh) is not leave taken: it has its own column and counts as a working day."""
     summary = attendance_service.build_summary(day_entries)
     leave_days_by_type = {}
-    wfh_days = 0.0
     for leave_row in approved_leaves:
         if leave_row["employee_id"] != person["id"]:
             continue
         days_inside = count_leave_days_inside(leave_row, first_day, last_day, holidays, leave_types)
-        if leave_row["leave_type"] == WFH_LEAVE_TYPE:
-            wfh_days += days_inside
-        elif days_inside > 0:
+        if days_inside > 0:
             leave_days_by_type[leave_row["leave_type"]] = leave_days_by_type.get(leave_row["leave_type"], 0.0) + days_inside
+    wfh_days = sum(count_wfh_days_inside(wfh_row, first_day, last_day, holidays)
+                   for wfh_row in approved_wfh if wfh_row["employee_id"] == person["id"])
     return {
         "emp_id": person["emp_id"], "full_name": person["full_name"], "dept": person.get("dept"),
         "present_days": summary["present"], "half_days": summary["half_day"], "absent_days": summary["absent"],
@@ -343,15 +381,15 @@ def get_employee_report(admin, start_date, end_date):
     people = [person for person in attendance_store.list_people()
               if person.get("role") != "superadmin" and attendance_service.get_access_level(person) is not None]
     calendar_data = attendance_service.load_calendar_data([person["id"] for person in people], first_day, last_day)
-    _attendance_rows, holidays, approved_leaves, leave_types = calendar_data
+    _attendance_rows, holidays, approved_leaves, approved_wfh, leave_types = calendar_data
 
     today = attendance_service.get_today()
     employee_rows = [build_report_row(person, attendance_service.build_entries_for_person(person["id"], first_day, last_day, calendar_data, today),
-                                      approved_leaves, holidays, leave_types, first_day, last_day, settings)
+                                      approved_leaves, approved_wfh, holidays, leave_types, first_day, last_day, settings)
                      for person in people]
 
-    # One column per leave type (work from home has its own column). A type that was switched off but still has leave in the period is kept too.
-    leave_type_names = {code: leave_type["name"] for code, leave_type in leave_types.items() if code != WFH_LEAVE_TYPE}
+    # One column per leave type (work from home is not leave: it has its own column). A type that was switched off but still has leave in the period is kept too.
+    leave_type_names = {code: leave_type["name"] for code, leave_type in leave_types.items()}
     for employee_row in employee_rows:
         for code in employee_row["leave_days"]:
             leave_type_names.setdefault(code, code)

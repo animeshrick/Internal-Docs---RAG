@@ -140,6 +140,17 @@ def list_approved_leaves(employee_ids, start_date, end_date):
                          "Reading the approved leaves")
 
 
+def list_approved_wfh(employee_ids, start_date, end_date):
+    """Approved work from home that touches the date range, for the given employees (its own table, not leave)."""
+    if not employee_ids:
+        return []
+    id_list = ",".join(str(employee_id) for employee_id in employee_ids)
+    return read_all_rows("wfh_requests", {"select": "employee_id,start_date,end_date,day_type,days", "status": "eq.approved",
+                                          "employee_id": f"in.({id_list})", "start_date": f"lte.{end_date}", "end_date": f"gte.{start_date}",
+                                          "order": "id.asc"},
+                         "Reading the approved work from home")
+
+
 # ------------------------------------------------------------------ the daily record
 def get_attendance(employee_id, work_date):
     rows = read_rows(ATTENDANCE_TABLE_NAME, {"select": "*", "employee_id": f"eq.{employee_id}", "work_date": f"eq.{work_date}", "limit": 1},

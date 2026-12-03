@@ -22,6 +22,10 @@ Missed check-in or check-out:
       can still see team attendance (the hierarchy above), but neither of them can approve or reject a
       correction any more; nothing is auto-approved. See decide_correction().
 Check-in and check-out work only from the office network when network_check_enabled is true (off while testing).
+
+Work from home (its own requests, see hr/wfh) is not leave: an approved WFH day is a working day. Checking in
+is optional on it, the office network check is skipped, and the day counts as worked either way (status "wfh"
+when there is no check-in, or when the check-in ended as absent or without a check-out).
 """
 import ipaddress
 from datetime import date, datetime, time, timedelta, timezone
@@ -251,24 +255,28 @@ def is_before_office_end(moment, settings):
 
 
 def find_non_working_reason(day, holiday_name, leave_row):
-    """Why nothing is expected on this day (weekend, holiday, full day of approved leave or WFH), or None."""
+    """Why nothing is expected on this day (weekend, holiday or a full day of approved leave), or None.
+    Work from home is not here on purpose: it is a working day."""
     if day.weekday() >= 5:
         return "weekend"
     if holiday_name:
         return "holiday"
     if leave_row is not None and leave_row["day_type"] == "full":
-        return "wfh" if leave_row["leave_type"] == "wfh" else "on_leave"
+        return "on_leave"
     return None
 
 
-def build_day_entry(day, row, holiday_name, leave_row, leave_types, today):
-    """One line of a calendar: the day, its status and the times. row is the attendance row (or None)."""
+def build_day_entry(day, row, holiday_name, leave_row, leave_types, today, wfh_row=None):
+    """One line of a calendar: the day, its status and the times. row is the attendance row (or None).
+    wfh_row is the approved work from home of that day (or None). It counts as a working day, so it is never absent."""
     entry = {"date": day.isoformat(), "weekday": WEEKDAY_NAMES[day.weekday()], "status": None, "check_in_at": None,
              "check_out_at": None, "worked_minutes": None, "is_late": False, "is_early_leave": False,
              "check_in_reason": None, "check_out_reason": None, "note": None}
     if leave_row is not None:
         leave_name = leave_types.get(leave_row["leave_type"], {}).get("name", leave_row["leave_type"])
         entry["note"] = f"{leave_name} ({'half day' if leave_row['day_type'] == 'half' else 'full day'})"
+    elif wfh_row is not None:
+        entry["note"] = f"Work From Home ({'half day' if wfh_row['day_type'] == 'half' else 'full day'})"
     elif holiday_name:
         entry["note"] = holiday_name
 
@@ -276,6 +284,8 @@ def build_day_entry(day, row, holiday_name, leave_row, leave_types, today):
         status = row["status"]
         if status == "checked_in" and day < today:
             status = "incomplete"                      # never checked out: needs a correction
+        if wfh_row is not None and leave_row is None and status in ("incomplete", "absent"):
+            status = "wfh"                             # checking in from home is optional, so it never turns the day into a problem
         entry.update(status=status, check_in_at=row["check_in_at"], check_out_at=row["check_out_at"],
                      worked_minutes=row["worked_minutes"], is_late=row["is_late"], is_early_leave=row["is_early_leave"],
                      check_in_reason=row.get("check_in_reason"), check_out_reason=row.get("check_out_reason"))
@@ -284,7 +294,9 @@ def build_day_entry(day, row, holiday_name, leave_row, leave_types, today):
     elif holiday_name:
         entry["status"] = "holiday"
     elif leave_row is not None:
-        entry["status"] = "wfh" if leave_row["leave_type"] == "wfh" else "on_leave"
+        entry["status"] = "on_leave"
+    elif wfh_row is not None:
+        entry["status"] = "wfh"
     elif day > today:
         entry["status"] = "upcoming"                   # a working day that has not come yet: never "absent"
     elif day == today:
@@ -306,14 +318,17 @@ def build_summary(entries):
 
 
 def load_calendar_data(employee_ids, first_day, last_day):
-    """Everything needed to build day entries for these people: rows, holidays, approved leave and leave type names."""
+    """Everything needed to build day entries for these people: rows, holidays, approved leave, approved work from home
+    and leave type names. Returns (rows, holidays, leaves, wfh_rows, leave_types)."""
     rows = {(row["employee_id"], row["work_date"]): row for row in attendance_store.list_attendance(employee_ids, first_day, last_day)}
     holidays = {row["holiday_date"]: row["name"] for row in attendance_store.list_holidays(first_day, last_day)}
     leaves = attendance_store.list_approved_leaves(employee_ids, first_day, last_day)
-    return rows, holidays, leaves, leave_store.get_leave_types()
+    wfh_rows = attendance_store.list_approved_wfh(employee_ids, first_day, last_day)
+    return rows, holidays, leaves, wfh_rows, leave_store.get_leave_types()
 
 
 def find_leave(leaves, employee_id, day):
+    """The approved leave (or approved work from home) of this person that covers this day, or None."""
     for leave_row in leaves:
         if leave_row["employee_id"] == employee_id and date.fromisoformat(leave_row["start_date"]) <= day <= date.fromisoformat(leave_row["end_date"]):
             return leave_row
@@ -321,17 +336,29 @@ def find_leave(leaves, employee_id, day):
 
 
 def build_entries_for_person(employee_id, first_day, last_day, data, today):
-    rows, holidays, leaves, leave_types = data
+    rows, holidays, leaves, wfh_rows, leave_types = data
     entries = []
     day = first_day
     while day <= last_day:
         entries.append(build_day_entry(day, rows.get((employee_id, day.isoformat())), holidays.get(day.isoformat()),
-                                       find_leave(leaves, employee_id, day), leave_types, today))
+                                       find_leave(leaves, employee_id, day), leave_types, today,
+                                       find_leave(wfh_rows, employee_id, day)))
         day += timedelta(days=1)
     return entries
 
 
 # ------------------------------------------------------------------ check in and check out
+def find_wfh_today(employee_id, today):
+    """The approved work from home that covers today (a full or a half day), or None."""
+    return find_leave(attendance_store.list_approved_wfh([employee_id], today, today), employee_id, today)
+
+
+def check_network_unless_wfh(settings, client_ip, employee_id, today):
+    """The office network check, skipped on an approved work from home day (the person is not in the office)."""
+    if settings["network_check_enabled"] and find_wfh_today(employee_id, today) is None:
+        check_network(settings, client_ip)
+
+
 def describe_today(employee_id, today):
     """Returns (row, why nothing is expected today or None, holiday name)."""
     row = attendance_store.get_attendance(employee_id, today)
@@ -343,7 +370,7 @@ def describe_today(employee_id, today):
 
 def explain_non_working_day(reason, holiday_name):
     return {"weekend": "Today is a weekend.", "holiday": f"Today is a company holiday ({holiday_name}).",
-            "on_leave": "You are on approved leave today.", "wfh": "You are working from home today."}.get(reason)
+            "on_leave": "You are on approved leave today."}.get(reason)
 
 
 def get_today_state(employee):
@@ -354,7 +381,8 @@ def get_today_state(employee):
     evaluation = row or {}
     return {
         "work_date": today.isoformat(),
-        "day_note": explain_non_working_day(reason, holiday_name),
+        "day_note": explain_non_working_day(reason, holiday_name) or (
+            "You are working from home today. Checking in is optional and the day counts as worked." if find_wfh_today(employee["employee_id"], today) else None),
         "checked_in_at": evaluation.get("check_in_at"),
         "checked_out_at": evaluation.get("check_out_at"),
         "status": evaluation.get("status", "not_checked_in"),
@@ -376,9 +404,9 @@ def check_in(employee, client_ip, reason=None):
     """reason is kept only when the person is late; on time there is nothing to explain, so the text is dropped."""
     require_attendance(employee)
     settings = read_settings()
-    check_network(settings, client_ip)
     now = get_now()
     today = now.astimezone(COMPANY_TIME_ZONE).date()
+    check_network_unless_wfh(settings, client_ip, employee["employee_id"], today)
 
     row, non_working_reason, holiday_name = describe_today(employee["employee_id"], today)
     if row is not None:
@@ -402,9 +430,9 @@ def check_out(employee, client_ip, reason=None):
     """reason is kept only when the person leaves before the end of office hours (7 PM); otherwise it is dropped."""
     require_attendance(employee)
     settings = read_settings()
-    check_network(settings, client_ip)
     now = get_now()
     today = now.astimezone(COMPANY_TIME_ZONE).date()
+    check_network_unless_wfh(settings, client_ip, employee["employee_id"], today)
 
     row = attendance_store.get_attendance(employee["employee_id"], today)
     if row is None:

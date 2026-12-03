@@ -48,6 +48,7 @@ class FakeAttendanceDatabase:
         self.networks = []
         self.holidays = {"2026-12-25": "Christmas"}
         self.leaves = []                   # {"employee_id", "leave_type", "start_date", "end_date", "day_type"}
+        self.wfh = []                      # approved work from home: {"employee_id", "start_date", "end_date", "day_type", "days"}
         self.attendance = []
         self.corrections = []
         self.next_id = 1
@@ -60,13 +61,13 @@ class FakeAttendanceDatabase:
         monkeypatch.setattr(attendance_service, "get_now", lambda: self.now)
         for name in ("get_settings update_settings list_active_office_networks list_all_office_networks insert_office_network "
                      "update_office_network list_people get_person list_holidays list_all_holidays get_holiday insert_holiday "
-                     "update_holiday delete_holiday list_approved_leaves "
+                     "update_holiday delete_holiday list_approved_leaves list_approved_wfh "
                      "get_attendance list_attendance insert_attendance update_attendance insert_correction get_correction "
                      "list_corrections update_correction").split():
             monkeypatch.setattr(attendance_store, name, getattr(self, name))
         monkeypatch.setattr(people_store, "find_employee", self.find_employee)
         monkeypatch.setattr(leave_store, "get_leave_types",
-                        lambda: {"casual": {"name": "Casual Leave"}, "wfh": {"name": "Work From Home"}})
+                        lambda: {"casual": {"name": "Casual Leave"}})
         return self
 
     def new_id(self):
@@ -149,6 +150,10 @@ class FakeAttendanceDatabase:
     def list_approved_leaves(self, employee_ids, start_date, end_date):
         return [leave for leave in self.leaves if leave["employee_id"] in employee_ids
                 and leave["start_date"] <= str(end_date) and leave["end_date"] >= str(start_date)]
+
+    def list_approved_wfh(self, employee_ids, start_date, end_date):
+        return [dict(item, days=item.get("days", 1)) for item in self.wfh if item["employee_id"] in employee_ids
+                and item["start_date"] <= str(end_date) and item["end_date"] >= str(start_date)]
 
     # ---- the daily record
     def get_attendance(self, employee_id, work_date):

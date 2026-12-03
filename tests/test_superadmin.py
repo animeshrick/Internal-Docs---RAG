@@ -12,6 +12,8 @@ from app.hr.leave import store as leave_store
 from app.hr.leave.service import LeaveError
 from app.hr.superadmin import service
 from app.hr.superadmin import store as superadmin_store
+from app.hr.wfh import store as wfh_store
+from app.hr.wfh.service import WfhError
 from fakes_attendance import FakeAttendanceDatabase, india, login_of, row_of
 
 HR, EMPLOYEE, CEO, ADMIN = (login_of(person_id) for person_id in (1, 3, 5, 8))
@@ -40,6 +42,10 @@ def database(monkeypatch):
         saved.append(fields)
         return dict(fields, id=len(saved))
     monkeypatch.setattr(leave_store, "insert_leave_request", insert)
+    saved_wfh = []
+    fake.saved_wfh = saved_wfh
+    monkeypatch.setattr(wfh_store, "find_overlapping_requests", lambda *args: [])
+    monkeypatch.setattr(wfh_store, "insert_request", lambda fields: saved_wfh.append(fields) or dict(fields, id=len(saved_wfh)))
 
     audit_entries = []
     fake.audit_entries = audit_entries
@@ -200,6 +206,38 @@ def test_the_longest_request_and_a_bad_end_date_are_refused(database, monkeypatc
         service.apply_leave(ADMIN, "EMP-3", "casual", date(2026, 11, 12), date(2026, 11, 10), "full", None)
 
 
+# ------------------------------------------------------------------ work from home applied by the super admin
+def test_wfh_is_approved_at_once_even_for_an_old_date_and_never_touches_leave(database):
+    result = service.apply_wfh(ADMIN, "EMP-3", date(2026, 8, 3), date(2026, 8, 4), "full", "forgot to apply")
+    row = database.saved_wfh[0]
+    assert (row["status"], row["approver_id"], row["employee_id"], row["days"]) == ("approved", 8, 3, 2)
+    assert database.saved_leaves == []
+    assert "Work From Home for" in result["message"] and "approved" in result["message"]
+
+
+def test_wfh_by_the_super_admin_writes_an_audit_entry(database):
+    service.apply_wfh(ADMIN, "EMP-3", date(2026, 11, 12), None, "full", "forgot to apply")
+    entry = database.audit_entries[0]
+    assert entry["action"] == "wfh_applied" and entry["target_emp_id"] == "EMP-3"
+    assert entry["details"]["reason"] == "forgot to apply" and entry["details"]["days"] == 1
+
+
+def test_wfh_by_the_super_admin_follows_the_same_barriers(database):
+    for person in (HR, EMPLOYEE, CEO):
+        with pytest.raises(LeaveError) as error:
+            service.apply_wfh(person, "EMP-3", date(2026, 11, 12), None, "full", None)
+        assert error.value.status_code == 403
+    with pytest.raises(WfhError, match="could not find"):
+        service.apply_wfh(ADMIN, "EMP-99", date(2026, 11, 12), None, "full", None)
+    with pytest.raises(WfhError, match="no work from home of its own"):
+        service.apply_wfh(ADMIN, "EMP-8", date(2026, 11, 12), None, "full", None)
+    with pytest.raises(WfhError, match="week off"):
+        service.apply_wfh(ADMIN, "EMP-3", date(2026, 11, 14), None, "full", None)                  # Saturday
+    with pytest.raises(WfhError, match="company holiday"):
+        service.apply_wfh(ADMIN, "EMP-3", date(2026, 12, 25), None, "full", None)
+    assert database.saved_wfh == []
+
+
 # ------------------------------------------------------------------ the audit trail
 def test_applying_leave_writes_an_audit_entry(database):
     service.apply_leave(ADMIN, "EMP-3", "casual", date(2026, 11, 12), None, "full", "forgot to apply")
@@ -304,11 +342,11 @@ def test_a_day_with_no_check_out_is_counted_on_its_own(database):
 
 
 def test_leave_taken_is_added_up_per_type_and_cut_at_the_edges_of_the_period(database, monkeypatch):
-    monkeypatch.setattr(leave_store, "get_leave_types", lambda: {"casual": CASUAL, "wfh": {"code": "wfh", "name": "Work From Home"}})
+    monkeypatch.setattr(leave_store, "get_leave_types", lambda: {"casual": CASUAL})
     add_leave(database, ANN, "casual", "2026-10-29", "2026-11-03", 4)          # starts before the period: only Mon 2 Nov and Tue 3 Nov are inside
     add_leave(database, ANN, "casual", "2026-11-09", "2026-11-10", 2)
     add_leave(database, ANN, "casual", "2026-11-11", "2026-11-11", 0.5, day_type="half")
-    add_leave(database, ANN, "wfh", "2026-11-05", "2026-11-05", 1)
+    database.wfh.append({"employee_id": ANN, "start_date": "2026-11-05", "end_date": "2026-11-05", "day_type": "full", "days": 1})
     add_leave(database, 4, "casual", "2026-10-01", "2026-10-02", 2)            # before the period: not counted
 
     report = service.get_employee_report(ADMIN, date(2026, 11, 1), date(2026, 11, 12))

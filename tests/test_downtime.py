@@ -13,6 +13,8 @@ from app.hr.reports import store as reports_store
     ("/payroll/payslips/mine", "payslips"),
     ("/leave/apply", "leave_and_wfh"),
     ("/leave/mine", "leave_and_wfh"),
+    ("/wfh/apply", "leave_and_wfh"),
+    ("/wfh/5/cancel", "leave_and_wfh"),
     ("/pending-actions/7/document", "leave_and_wfh"),
     ("/attendance/today", "attendance"),
     ("/attendance/team", "attendance"),

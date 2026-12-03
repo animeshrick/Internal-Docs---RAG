@@ -13,7 +13,7 @@ the current list so the frontend can show a maintenance screen on the matching p
 waiting for every request on them to fail one by one.
 
 Some frontend pages share the exact same backend routes and so share one key here:
-    leave_and_wfh   - the Leave page and the WFH page (both call /leave/* and /pending-actions/*)
+    leave_and_wfh   - the Leave page and the WFH page (they call /leave/*, /wfh/* and /pending-actions/*)
     attendance      - the Attendance page and the Attendance-team page (both call /attendance/*)
 A few pages have no backend routes of their own to gate (Home, and Approvals, which only calls
 the leave/attendance routes above); their key only hides the frontend page, with nothing
@@ -43,6 +43,7 @@ _PAGE_KEY_BY_PATH_PREFIX = [
     ("/payroll", "payslips"),
     ("/pending-actions", "leave_and_wfh"),
     ("/leave", "leave_and_wfh"),
+    ("/wfh", "leave_and_wfh"),
     ("/attendance", "attendance"),
     ("/celebrations", "home"),
     ("/documents", "documents"),
