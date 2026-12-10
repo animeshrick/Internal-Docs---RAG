@@ -22,6 +22,8 @@ Missed check-in or check-out:
       can still see team attendance (the hierarchy above), but neither of them can approve or reject a
       correction any more; nothing is auto-approved. See decide_correction().
 Check-in and check-out work only from the office network when network_check_enabled is true (off while testing).
+Each check-in and check-out also saves the kind of device it came from (android / ios / web / unknown) as JSON in
+check_in_device / check_out_device - see hr/attendance/device.py. It is only recorded, no rule uses it yet.
 
 Work from home (its own requests, see hr/wfh) is not leave: an approved WFH day is a working day. Checking in
 is optional on it, the office network check is skipped, and the day counts as worked either way (status "wfh"
@@ -400,8 +402,9 @@ def get_today_state(employee):
     }
 
 
-def check_in(employee, client_ip, reason=None):
-    """reason is kept only when the person is late; on time there is nothing to explain, so the text is dropped."""
+def check_in(employee, client_ip, reason=None, device=None):
+    """reason is kept only when the person is late; on time there is nothing to explain, so the text is dropped.
+    device is the dictionary of hr/attendance/device.py (what kind of device this came from); it is saved as it is."""
     require_attendance(employee)
     settings = read_settings()
     now = get_now()
@@ -419,6 +422,8 @@ def check_in(employee, client_ip, reason=None):
               "check_in_ip": str(client_ip), "status": evaluation["status"], "is_late": evaluation["is_late"], "source": "self"}
     if evaluation["is_late"] and clean_reason(reason):
         fields["check_in_reason"] = clean_reason(reason)      # only written when there is one, so a day on time never touches the column
+    if device:
+        fields["check_in_device"] = device                    # only written when given, so the column is never touched without a value
     try:
         attendance_store.insert_attendance(fields)
     except attendance_store.AttendanceConflictError:
@@ -426,8 +431,9 @@ def check_in(employee, client_ip, reason=None):
     return get_today_state(employee)
 
 
-def check_out(employee, client_ip, reason=None):
-    """reason is kept only when the person leaves before the end of office hours (7 PM); otherwise it is dropped."""
+def check_out(employee, client_ip, reason=None, device=None):
+    """reason is kept only when the person leaves before the end of office hours (7 PM); otherwise it is dropped.
+    device is the dictionary of hr/attendance/device.py; the check-in keeps its own, this one goes to check_out_device."""
     require_attendance(employee)
     settings = read_settings()
     now = get_now()
@@ -444,6 +450,8 @@ def check_out(employee, client_ip, reason=None):
     fields = {"check_out_at": now.isoformat(), "check_out_ip": str(client_ip), **evaluation}
     if is_before_office_end(now, settings) and clean_reason(reason):
         fields["check_out_reason"] = clean_reason(reason)
+    if device:
+        fields["check_out_device"] = device
     attendance_store.update_attendance(row["id"], fields)
     return get_today_state(employee)
 

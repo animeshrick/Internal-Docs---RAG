@@ -26,6 +26,7 @@ Endpoints:
     POST /attendance/check-in             check in (office network only, when the network check is on); an optional
                                           {"reason"} is kept only when the person is late
     POST /attendance/check-out            check out; an optional {"reason"} is kept only when it is before office end
+                                          (both also save the kind of device, read from the request headers, as JSON)
     GET  /attendance/mine                 my month (?month=2026-11)
     GET  /attendance/team                 HR and PM: everybody below me on one day (?date=2026-11-12)
     GET  /attendance/person/{emp_id}      HR and PM: one person's month
@@ -175,6 +176,7 @@ from app.core import version
 from app.core.config import get_setting
 from app.core.logs import APP_LOG, ERROR_LOG, write_log
 from app.identity import auth
+from app.hr.attendance import device as attendance_device
 from app.hr.attendance import service as attendance_service
 from app.hr.documents import service as documents_service
 from app.hr.documents import store as documents_store
@@ -580,13 +582,15 @@ def attendance_today(employee: dict = Depends(get_ready_employee)):
 @app.post("/attendance/check-in", response_model=AttendanceTodayResponse)
 def attendance_check_in(request: Request, body: AttendanceMarkRequest | None = None, employee: dict = Depends(get_ready_employee)):
     """The body is optional (older screens send none). A reason is kept only when the check-in is late."""
-    return attendance_service.check_in(employee, get_client_ip(request), body.reason if body else None)
+    return attendance_service.check_in(employee, get_client_ip(request), body.reason if body else None,
+                                       device=attendance_device.read_device_info(request.headers))
 
 
 @app.post("/attendance/check-out", response_model=AttendanceTodayResponse)
 def attendance_check_out(request: Request, body: AttendanceMarkRequest | None = None, employee: dict = Depends(get_ready_employee)):
     """The body is optional (older screens send none). A reason is kept only when the check-out is before office end."""
-    return attendance_service.check_out(employee, get_client_ip(request), body.reason if body else None)
+    return attendance_service.check_out(employee, get_client_ip(request), body.reason if body else None,
+                                        device=attendance_device.read_device_info(request.headers))
 
 
 @app.get("/attendance/mine", response_model=AttendanceMonthResponse)

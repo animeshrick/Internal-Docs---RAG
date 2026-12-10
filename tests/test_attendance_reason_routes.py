@@ -21,8 +21,8 @@ def calls(monkeypatch):
     employee = {"employee_id": 3, "emp_id": "EMP003", "full_name": "Test", "dept": "IT", "role": "employee",
                 "must_change_password": False, "has_government_id": True}
     monkeypatch.setattr(main.auth, "load_employee_from_token", lambda token: employee)
-    monkeypatch.setattr(attendance_service, "check_in", lambda who, ip, reason=None: seen.append(("in", reason)) or TODAY_STATE)
-    monkeypatch.setattr(attendance_service, "check_out", lambda who, ip, reason=None: seen.append(("out", reason)) or TODAY_STATE)
+    monkeypatch.setattr(attendance_service, "check_in", lambda who, ip, reason=None, device=None: seen.append(("in", reason)) or TODAY_STATE)
+    monkeypatch.setattr(attendance_service, "check_out", lambda who, ip, reason=None, device=None: seen.append(("out", reason)) or TODAY_STATE)
     return seen
 
 
